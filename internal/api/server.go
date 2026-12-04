@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"sync"
 
+	"github.com/fastclaw-ai/fastclaw/internal/agc"
 	"github.com/fastclaw-ai/fastclaw/internal/agent"
 	"github.com/fastclaw-ai/fastclaw/internal/agl"
 	"github.com/fastclaw-ai/fastclaw/internal/auth"
@@ -54,9 +55,14 @@ type Server struct {
 	workspace workspace.Store
 	// aglHub links end users' own computers (/v1/machines, /agl). Nil
 	// leaves both off.
-	aglHub  *agl.Hub
-	acpMu   sync.Mutex
-	acpRuns map[string]*acpRunState
+	aglHub     *agl.Hub
+	acpMu      sync.Mutex
+	acpRuns    map[string]*acpRunState
+	agcOnce    sync.Once
+	agcEngine  *agc.Engine
+	agcErr     error
+	groupMemMu sync.Mutex
+	groupMem   map[string]agc.RoomState
 }
 
 // NewServer creates a new API server. authResolver is mandatory — there is
@@ -85,6 +91,10 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	if s.gatewayCfg == nil || s.gatewayCfg.HTTP.Endpoints.ChatCompletions.Enabled {
 		mux.HandleFunc("POST /v1/chat/completions",
 			s.authMiddleware(rateLimitMiddleware(s.limiter, getUserID, s.HandleChatCompletions)))
+		mux.HandleFunc("POST /v1/group-chat/completions",
+			s.authMiddleware(rateLimitMiddleware(s.limiter, getUserID, s.HandleGroupChatCompletions)))
+		mux.HandleFunc("DELETE /v1/group-chat/rooms/{id}/state",
+			s.authMiddleware(rateLimitMiddleware(s.limiter, getUserID, s.HandleDeleteGroupChatState)))
 	}
 	if s.gatewayCfg == nil || s.gatewayCfg.HTTP.Endpoints.Agents.Enabled {
 		// Agent management for integrating apps. Agents belong to the
