@@ -26,6 +26,14 @@ type jsonRPCRequest struct {
 	Params  interface{} `json:"params"`
 }
 
+// jsonRPCNotification is a request without an id: the server must not
+// answer it (e.g. notifications/initialized).
+type jsonRPCNotification struct {
+	JSONRPC string      `json:"jsonrpc"`
+	Method  string      `json:"method"`
+	Params  interface{} `json:"params,omitempty"`
+}
+
 type jsonRPCResponse struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      int             `json:"id"`
@@ -39,9 +47,9 @@ type jsonRPCError struct {
 }
 
 type initializeParams struct {
-	ProtocolVersion string       `json:"protocolVersion"`
-	Capabilities    struct{}     `json:"capabilities"`
-	ClientInfo      clientInfo   `json:"clientInfo"`
+	ProtocolVersion string     `json:"protocolVersion"`
+	Capabilities    struct{}   `json:"capabilities"`
+	ClientInfo      clientInfo `json:"clientInfo"`
 }
 
 type clientInfo struct {
