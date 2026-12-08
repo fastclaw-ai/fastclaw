@@ -3110,18 +3110,15 @@ func (d *DBStore) SaveSession(ctx context.Context, userID, agentID, sessionKey s
 }
 
 func (d *DBStore) ListSessions(ctx context.Context, userID, agentID string) ([]SessionMeta, error) {
-	// Include sessions owned by the caller AND sessions owned by any
-	// app_user whose owner_user_id is the caller. This surfaces IM
-	// conversations routed through an API-key-provisioned app_user's
-	// channel binding in the web dashboard sidebar.
+	// Return only sessions owned by userID. Child app_user conversations
+	// belong to downstream apps' end-user namespaces (which fetch them
+	// under that end user's identity or via /api/chats), not the account
+	// owner's personal FastClaw chat list.
 	rows, err := d.db.QueryContext(ctx,
 		fmt.Sprintf(`SELECT session_key, user_id, channel, account_id, chat_id, project_id, title, message_count, updated_at, COALESCE(chatter_user_id,'') FROM sessions
-			WHERE agent_id = %s AND (
-				user_id = %s OR user_id IN (
-					SELECT id FROM users WHERE owner_user_id = %s
-				)
-			) ORDER BY updated_at DESC`, d.ph(1), d.ph(2), d.ph(3)),
-		agentID, userID, userID)
+			WHERE user_id = %s AND agent_id = %s
+			ORDER BY updated_at DESC`, d.ph(1), d.ph(2)),
+		userID, agentID)
 	if err != nil {
 		return nil, err
 	}
