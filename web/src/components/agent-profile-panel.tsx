@@ -38,7 +38,16 @@ export default function AgentProfilePanel() {
   const [avatarPreview, setAvatarPreview] = React.useState<string | null>(null);
   const [avatarBust, setAvatarBust] = React.useState<number>(0);
   const [linkCopied, setLinkCopied] = React.useState(false);
+  const [idCopied, setIdCopied] = React.useState(false);
+  const idCopyTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
+
+  React.useEffect(() => {
+    setIdCopied(false);
+    return () => {
+      if (idCopyTimerRef.current) clearTimeout(idCopyTimerRef.current);
+    };
+  }, [agentId]);
 
   const refresh = React.useCallback(() => {
     if (!agentId) return;
@@ -229,12 +238,34 @@ export default function AgentProfilePanel() {
               placeholder={tr("My helper", "我的助手")}
               disabled={!isOwner}
             />
-            <p className="text-xs text-muted-foreground">
-              ID:{" "}
-              <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">
+            <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+              <span>ID:</span>
+              <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">
                 {agent.id}
               </code>
-            </p>
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(agent.id);
+                    setIdCopied(true);
+                    if (idCopyTimerRef.current) clearTimeout(idCopyTimerRef.current);
+                    idCopyTimerRef.current = setTimeout(() => setIdCopied(false), 2000);
+                  } catch {
+                    // clipboard blocked
+                  }
+                }}
+                title={idCopied ? tr("Copied", "已复制") : tr("Copy Agent ID", "复制 Agent ID")}
+                aria-label={tr("Copy Agent ID", "复制 Agent ID")}
+                className="inline-flex size-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              >
+                {idCopied ? (
+                  <Check className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+                ) : (
+                  <Copy className="size-3.5" />
+                )}
+              </button>
+            </div>
           </div>
         </div>
 
