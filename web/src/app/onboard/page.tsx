@@ -57,6 +57,7 @@ const PROVIDER_LABELS: Record<string, string> = {
   anthropic: "Anthropic",
   deepseek: "DeepSeek",
   ollama: "Ollama",
+  grouter: "gRouter",
   custom: "Custom",
 };
 
@@ -108,6 +109,12 @@ const PROVIDERS: Record<
     apiType: "openai-chat",
     authType: "bearer-token",
     models: ["qwen3.5:35b-a3b-int4"],
+  },
+  grouter: {
+    apiBase: "https://api.grouter.ai/v1",
+    apiType: "openai-chat",
+    authType: "bearer-token",
+    models: [],
   },
   custom: { apiBase: "", apiType: "openai-chat", authType: "bearer-token", models: [] },
 };
@@ -642,6 +649,7 @@ function ProviderStep(props: {
                 <SelectItem value="anthropic">Anthropic</SelectItem>
                 <SelectItem value="deepseek">DeepSeek</SelectItem>
                 <SelectItem value="ollama">Ollama</SelectItem>
+                <SelectItem value="grouter">gRouter</SelectItem>
                 <SelectItem value="custom">{tr("Custom", "自定义")}</SelectItem>
               </SelectContent>
             </Select>

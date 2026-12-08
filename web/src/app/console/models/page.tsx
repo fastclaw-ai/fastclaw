@@ -42,12 +42,10 @@ import {
   updateProvider,
   deleteProvider,
   type ModelEntry,
-  type ModelCost,
   type ProviderRow,
 } from "@/lib/api";
 import { useAgentIdFromURL } from "@/hooks/use-agent-id";
 import { useLocale } from "@/components/locale-provider";
-import { ModelPriceFields } from "@/components/model-price-fields";
 
 // Keep these maps in sync with onboard's ProviderStep so the two flows
 // look and behave identically — same preset set, same labels, same
@@ -65,6 +63,7 @@ const PROVIDER_PRESETS: Record<
   anthropic: { apiBase: "https://api.anthropic.com", apiType: "anthropic-messages", authType: "api-key", models: ["claude-opus-4-7", "claude-sonnet-4-7", "claude-haiku-4-5"] },
   deepseek: { apiBase: "https://api.deepseek.com", apiType: "openai-chat", authType: "bearer-token", models: ["deepseek-v4-pro", "deepseek-v4-flash"] },
   ollama: { apiBase: "http://localhost:11434/v1", apiType: "openai-chat", authType: "bearer-token", models: [] },
+  grouter: { apiBase: "https://api.grouter.ai/v1", apiType: "openai-chat", authType: "bearer-token", models: [] },
   custom: { apiBase: "", apiType: "openai-chat", authType: "bearer-token", models: [] },
 };
 
@@ -74,6 +73,7 @@ const PROVIDER_LABELS: Record<string, string> = {
   anthropic: "Anthropic",
   deepseek: "DeepSeek",
   ollama: "Ollama",
+  grouter: "gRouter",
   custom: "Custom",
 };
 
@@ -442,7 +442,6 @@ export default function ModelsPage({ scope = "user" }: { scope?: "auto" | "user"
       else if (field === "reasoning") m.reasoning = value as boolean;
       else if (field === "contextWindow") m.contextWindow = Number(value) || 0;
       else if (field === "maxTokens") m.maxTokens = Number(value) || 0;
-      else if (field === "cost") m.cost = value as ModelCost;
       updated[index] = m;
       return updated;
     });
@@ -1054,10 +1053,6 @@ export default function ModelsPage({ scope = "user" }: { scope?: "auto" | "user"
                       />
                     </div>
                   </div>
-                  <ModelPriceFields
-                    cost={m.cost}
-                    onChange={(cost) => handleUpdateModel(idx, "cost", cost)}
-                  />
                 </div>
                 );
               })}
