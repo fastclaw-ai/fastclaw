@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"mime"
 	"os"
 	"path/filepath"
@@ -73,31 +74,161 @@ func (f *LocalFS) scopeDir(agentID, projectID, sessionID string) string {
 	}
 }
 
-// resolvePath joins scopeDir with path and rejects attempts to escape via
-// "..". Any symbolic link inside the scope dir is left alone — escape via
-// symlinks is a filesystem-level trust boundary users control.
-func (f *LocalFS) resolvePath(agentID, projectID, sessionID, path string) (string, error) {
-	dir := f.scopeDir(agentID, projectID, sessionID)
-	absDir, err := filepath.Abs(dir)
+func validateScopeSegment(seg string) error {
+	if seg == "" {
+		return nil
+	}
+	if seg == "." || seg == ".." || strings.ContainsAny(seg, `/\`) {
+		return fmt.Errorf("workspace: invalid scope segment %q", seg)
+	}
+	return nil
+}
+
+func scopeSegments(agentID, projectID, sessionID string) ([]string, error) {
+	for _, seg := range []string{agentID, projectID, sessionID} {
+		if err := validateScopeSegment(seg); err != nil {
+			return nil, err
+		}
+	}
+	var segs []string
+	if agentID != "" {
+		segs = append(segs, agentID)
+	}
+	switch {
+	case projectID != "" && sessionID != "":
+		segs = append(segs, "projects", projectID, sessionID)
+	case projectID != "":
+		segs = append(segs, "projects", projectID)
+	case sessionID != "":
+		segs = append(segs, "sessions", sessionID)
+	}
+	return segs, nil
+}
+
+// cleanRelPath normalises a workspace-relative path and rejects any attempt
+// to traverse above the scope root via "..".
+func cleanRelPath(p string) (string, error) {
+	norm := filepath.ToSlash(p)
+	for strings.HasPrefix(norm, "/") {
+		norm = norm[1:]
+	}
+	if norm == "" {
+		return ".", nil
+	}
+	clean := filepath.Clean(filepath.FromSlash(norm))
+	if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || filepath.IsAbs(clean) {
+		return "", fmt.Errorf("workspace: path %q escapes scope root", p)
+	}
+	return clean, nil
+}
+
+// openScopeRoot opens an os.Root anchored at the (agent, project, session)
+// scope dir by stepping from f.root one segment at a time and rejecting any
+// symlink along the way. Because sandbox containers bind-mount scope dirs RW,
+// a container could otherwise replace a nested session dir with a symlink to a
+// host directory and trick a plain os.OpenRoot(scopeDir) into following it.
+func (f *LocalFS) openScopeRoot(agentID, projectID, sessionID string, create bool) (*os.Root, error) {
+	segs, err := scopeSegments(agentID, projectID, sessionID)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	full := filepath.Join(absDir, filepath.Clean("/"+path)) // strip leading ../
-	if full != absDir && !strings.HasPrefix(full, absDir+string(filepath.Separator)) {
-		return "", fmt.Errorf("workspace: path %q escapes scope root", path)
+	if create {
+		if err := os.MkdirAll(f.root, 0o755); err != nil {
+			return nil, err
+		}
 	}
-	return full, nil
+	cur, err := os.OpenRoot(f.root)
+	if err != nil {
+		return nil, err
+	}
+	for _, seg := range segs {
+		info, lerr := cur.Lstat(seg)
+		if errors.Is(lerr, os.ErrNotExist) {
+			if !create {
+				cur.Close()
+				return nil, os.ErrNotExist
+			}
+			if mkErr := cur.Mkdir(seg, 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+				cur.Close()
+				return nil, mkErr
+			}
+			info, lerr = cur.Lstat(seg)
+		}
+		if lerr != nil {
+			cur.Close()
+			return nil, lerr
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			cur.Close()
+			return nil, fmt.Errorf("workspace: symlink in scope path %q is not allowed", seg)
+		}
+		next, oerr := cur.OpenRoot(seg)
+		cur.Close()
+		if oerr != nil {
+			return nil, oerr
+		}
+		cur = next
+	}
+	return cur, nil
+}
+
+// rejectSymlinksInRoot ensures no existing component along rel inside root is
+// a symbolic link. Paired with os.Root (kernel-level confinement), this blocks
+// both host escapes and relative symlinks across sibling sessions under an
+// agent root. When checkLeaf is false, a symlink leaf is permitted (used by
+// Delete, which unlinks the symlink itself).
+func rejectSymlinksInRoot(root *os.Root, rel string, checkLeaf bool) error {
+	if rel == "." || rel == "" {
+		return nil
+	}
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	limit := len(parts)
+	if !checkLeaf {
+		limit--
+	}
+	cur := ""
+	for i := 0; i < limit; i++ {
+		if parts[i] == "" || parts[i] == "." {
+			continue
+		}
+		if cur == "" {
+			cur = parts[i]
+		} else {
+			cur = cur + "/" + parts[i]
+		}
+		info, err := root.Lstat(cur)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("workspace: symlink %q is not allowed", rel)
+		}
+	}
+	return nil
 }
 
 func (f *LocalFS) Put(ctx context.Context, agentID, projectID, sessionID, path string, r io.Reader, _ int64, _ string) error {
-	full, err := f.resolvePath(agentID, projectID, sessionID, path)
+	rel, err := cleanRelPath(path)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+	root, err := f.openScopeRoot(agentID, projectID, sessionID, true)
+	if err != nil {
 		return err
 	}
-	out, err := os.OpenFile(full, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	defer root.Close()
+	if err := rejectSymlinksInRoot(root, rel, true); err != nil {
+		return err
+	}
+	if parent := filepath.Dir(rel); parent != "." {
+		if err := root.MkdirAll(parent, 0o755); err != nil {
+			return err
+		}
+	}
+	out, err := root.OpenFile(rel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
 		return err
 	}
@@ -109,11 +240,22 @@ func (f *LocalFS) Put(ctx context.Context, agentID, projectID, sessionID, path s
 }
 
 func (f *LocalFS) Get(ctx context.Context, agentID, projectID, sessionID, path string) (io.ReadCloser, error) {
-	full, err := f.resolvePath(agentID, projectID, sessionID, path)
+	rel, err := cleanRelPath(path)
 	if err != nil {
 		return nil, err
 	}
-	rc, err := os.Open(full)
+	root, err := f.openScopeRoot(agentID, projectID, sessionID, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	if err := rejectSymlinksInRoot(root, rel, true); err != nil {
+		return nil, err
+	}
+	rc, err := root.Open(rel)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, ErrNotFound
 	}
@@ -121,11 +263,22 @@ func (f *LocalFS) Get(ctx context.Context, agentID, projectID, sessionID, path s
 }
 
 func (f *LocalFS) Stat(ctx context.Context, agentID, projectID, sessionID, path string) (*ObjectInfo, error) {
-	full, err := f.resolvePath(agentID, projectID, sessionID, path)
+	rel, err := cleanRelPath(path)
 	if err != nil {
 		return nil, err
 	}
-	info, err := os.Stat(full)
+	root, err := f.openScopeRoot(agentID, projectID, sessionID, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	if err := rejectSymlinksInRoot(root, rel, true); err != nil {
+		return nil, err
+	}
+	info, err := root.Stat(rel)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, ErrNotFound
 	}
@@ -168,14 +321,25 @@ var buildArtifactDirs = map[string]bool{
 func IsBuildArtifactDir(name string) bool { return buildArtifactDirs[name] }
 
 func (f *LocalFS) List(ctx context.Context, agentID, projectID, sessionID string) ([]ObjectInfo, error) {
-	dir := f.scopeDir(agentID, projectID, sessionID)
+	root, err := f.openScopeRoot(agentID, projectID, sessionID, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+
 	var out []ObjectInfo
-	err := filepath.WalkDir(dir, func(p string, d os.DirEntry, walkErr error) error {
+	err = fs.WalkDir(root.FS(), ".", func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			if errors.Is(walkErr, os.ErrNotExist) {
-				return filepath.SkipAll
+				return fs.SkipAll
 			}
 			return walkErr
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			return nil
 		}
 		if d.IsDir() {
 			// Prune build-artifact / dependency trees. A scaffolded node
@@ -185,21 +349,20 @@ func (f *LocalFS) List(ctx context.Context, agentID, projectID, sessionID string
 			// copies it all to the durable store). The running dev server
 			// reads these straight off the bind mount, so pruning them
 			// here is invisible to the app. Never prune the scope root.
-			if p != dir && buildArtifactDirs[d.Name()] {
-				return filepath.SkipDir
+			if p != "." && buildArtifactDirs[d.Name()] {
+				return fs.SkipDir
 			}
 			return nil
 		}
-		rel, err := filepath.Rel(dir, p)
-		if err != nil {
-			return err
+		if !d.Type().IsRegular() {
+			return nil
 		}
 		info, err := d.Info()
 		if err != nil {
 			return err
 		}
 		out = append(out, ObjectInfo{
-			Path:        filepath.ToSlash(rel),
+			Path:        p,
 			Size:        info.Size(),
 			ContentType: mime.TypeByExtension(filepath.Ext(p)),
 			ModTime:     info.ModTime().UTC(),
@@ -224,24 +387,51 @@ func (f *LocalFS) List(ctx context.Context, agentID, projectID, sessionID string
 // destination dirs are removed first so MkdirAll-style placeholders
 // from earlier code paths don't trip the conflict check.
 func (f *LocalFS) Move(ctx context.Context, agentID, fromProjectID, fromSessionID, toProjectID, toSessionID string) error {
-	src := f.scopeDir(agentID, fromProjectID, fromSessionID)
-	dst := f.scopeDir(agentID, toProjectID, toSessionID)
-	if src == dst {
+	srcSegs, err := scopeSegments("", fromProjectID, fromSessionID)
+	if err != nil {
+		return err
+	}
+	dstSegs, err := scopeSegments("", toProjectID, toSessionID)
+	if err != nil {
+		return err
+	}
+	if len(srcSegs) == 0 || len(dstSegs) == 0 {
+		return fmt.Errorf("workspace: move requires non-root source and destination scopes")
+	}
+	srcRel := filepath.Join(srcSegs...)
+	dstRel := filepath.Join(dstSegs...)
+	if srcRel == dstRel {
 		return nil
 	}
-	if _, err := os.Stat(src); errors.Is(err, os.ErrNotExist) {
+
+	agentRoot, err := f.openScopeRoot(agentID, "", "", false)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer agentRoot.Close()
+
+	if err := rejectSymlinksInRoot(agentRoot, srcRel, true); err != nil {
+		return err
+	}
+	if _, err := agentRoot.Lstat(srcRel); errors.Is(err, os.ErrNotExist) {
 		return nil
 	} else if err != nil {
 		return err
 	}
-	if info, err := os.Stat(dst); err == nil {
+	if err := rejectSymlinksInRoot(agentRoot, dstRel, true); err != nil {
+		return err
+	}
+	if info, err := agentRoot.Lstat(dstRel); err == nil {
 		if info.IsDir() {
-			entries, rderr := os.ReadDir(dst)
+			entries, rderr := fs.ReadDir(agentRoot.FS(), filepath.ToSlash(dstRel))
 			if rderr != nil {
 				return rderr
 			}
 			if len(entries) == 0 {
-				if rmErr := os.Remove(dst); rmErr != nil {
+				if rmErr := agentRoot.Remove(dstRel); rmErr != nil {
 					return rmErr
 				}
 			} else {
@@ -253,18 +443,31 @@ func (f *LocalFS) Move(ctx context.Context, agentID, fromProjectID, fromSessionI
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return err
+	if parent := filepath.Dir(dstRel); parent != "." {
+		if err := agentRoot.MkdirAll(parent, 0o755); err != nil {
+			return err
+		}
 	}
-	return os.Rename(src, dst)
+	return agentRoot.Rename(srcRel, dstRel)
 }
 
 func (f *LocalFS) Delete(ctx context.Context, agentID, projectID, sessionID, path string) error {
-	full, err := f.resolvePath(agentID, projectID, sessionID, path)
+	rel, err := cleanRelPath(path)
 	if err != nil {
 		return err
 	}
-	err = os.Remove(full)
+	root, err := f.openScopeRoot(agentID, projectID, sessionID, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if err := rejectSymlinksInRoot(root, rel, false); err != nil {
+		return err
+	}
+	err = root.Remove(rel)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}

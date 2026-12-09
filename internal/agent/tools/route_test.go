@@ -37,7 +37,9 @@ func TestFastClawInternalPathsIncludeRootAndEnvHome(t *testing.T) {
 }
 
 func TestRouteForDoesNotExposeFastClawInternalsViaHostFS(t *testing.T) {
-	r := &Registry{executor: fakeExecutor{}}
+	t.Setenv("FASTCLAW_DEPLOY", "")
+	t.Setenv("FASTCLAW_SANDBOX_ENFORCE", "")
+	r := &Registry{executor: fakeExecutor{}, callerIsAdmin: true}
 
 	if got := r.routeFor("/root/.fastclaw/workspaces", OpList); got != RouteSandbox {
 		t.Fatalf("routeFor FastClaw internal path = %v, want RouteSandbox", got)

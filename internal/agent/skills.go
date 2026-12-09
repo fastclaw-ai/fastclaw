@@ -528,17 +528,18 @@ func (sl *SkillsLoader) SkillEnvVars(skillName string) map[string]string {
 		env[k] = v
 	}
 	// If apiKey is set and the skill has a primaryEnv, inject it
-	if entry.APIKey != "" {
+	if entry.APIKey != "" && skillName != "" && skillName != "." && skillName != ".." && !strings.ContainsAny(skillName, `/\`) {
 		// Find the skill to get primaryEnv
 		// This is a convenience — the skill's primaryEnv tells us which env var the apiKey maps to
 		for _, dir := range sl.allSkillDirs() {
-			skillDir := filepath.Join(dir, skillName)
-			fm := parseFrontmatter(filepath.Join(skillDir, "SKILL.md"))
-			if fm != nil && fm.Metadata.Kind == yaml.MappingNode {
-				meta := parseMetadata(&fm.Metadata)
-				if meta != nil && meta.Meta() != nil && meta.Meta().PrimaryEnv != "" {
-					env[meta.Meta().PrimaryEnv] = entry.APIKey
-					break
+			if data, ok := readSkillMDNoSymlink(dir, skillName); ok {
+				fm := parseFrontmatterFromBytes(data)
+				if fm != nil && fm.Metadata.Kind == yaml.MappingNode {
+					meta := parseMetadata(&fm.Metadata)
+					if meta != nil && meta.Meta() != nil && meta.Meta().PrimaryEnv != "" {
+						env[meta.Meta().PrimaryEnv] = entry.APIKey
+						break
+					}
 				}
 			}
 		}
@@ -618,6 +619,36 @@ func userSkillsRootDir(userID string) string {
 	return filepath.Join(base, "users", userID)
 }
 
+// readSkillMDNoSymlink reads `<dir>/<skillName>/SKILL.md` through an os.Root
+// anchored at dir, rejecting symlinks for either the skill folder or SKILL.md.
+// This prevents a sandbox container with RW access to a user's skills folder
+// from planting a symlink to exfiltrate host files into the skill catalog.
+func readSkillMDNoSymlink(dir, skillName string) ([]byte, bool) {
+	if dir == "" || skillName == "" || skillName == "." || skillName == ".." || strings.ContainsAny(skillName, `/\`) {
+		return nil, false
+	}
+	dirRoot, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, false
+	}
+	defer dirRoot.Close()
+
+	info, err := dirRoot.Lstat(skillName)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil, false
+	}
+	rel := filepath.Join(skillName, "SKILL.md")
+	finfo, err := dirRoot.Lstat(rel)
+	if err != nil || finfo.Mode()&os.ModeSymlink != 0 || !finfo.Mode().IsRegular() {
+		return nil, false
+	}
+	data, err := dirRoot.ReadFile(rel)
+	if err != nil {
+		return nil, false
+	}
+	return data, true
+}
+
 // discoverSkillsEnhanced scans a directory for skill subdirectories with SKILL.md,
 // parses frontmatter, and applies gating. It deliberately does not keep the
 // full SKILL.md body in memory for default skills; the model loads that body
@@ -631,13 +662,12 @@ func discoverSkillsEnhanced(dir string, layer string) map[string]Skill {
 	}
 
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if !entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
 			continue
 		}
 		skillDir := filepath.Join(dir, entry.Name())
-		skillFile := filepath.Join(skillDir, "SKILL.md")
-		data, err := os.ReadFile(skillFile)
-		if err != nil {
+		data, ok := readSkillMDNoSymlink(dir, entry.Name())
+		if !ok {
 			continue
 		}
 
@@ -678,7 +708,16 @@ func discoverSkillsEnhanced(dir string, layer string) map[string]Skill {
 }
 
 func loadSkillContent(skillDir string) string {
-	data, err := os.ReadFile(filepath.Join(skillDir, "SKILL.md"))
+	dirRoot, err := os.OpenRoot(skillDir)
+	if err != nil {
+		return ""
+	}
+	defer dirRoot.Close()
+	info, err := dirRoot.Lstat("SKILL.md")
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return ""
+	}
+	data, err := dirRoot.ReadFile("SKILL.md")
 	if err != nil {
 		return ""
 	}

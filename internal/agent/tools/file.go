@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -193,43 +194,45 @@ func hostHomePath(path string) (string, bool) {
 		return "", false
 	}
 	if path == "~" || strings.HasPrefix(path, "~/") {
-		// Sandbox-only / FastClaw-internal subtrees: skip host expansion
-		// so the read/write falls through to the sandbox executor instead
-		// of trying (and failing) on host disk where the path doesn't
-		// exist. Symmetric to the absolute-path guard below.
-		//   ~/.fastclaw/... — runtime internals (db, workspaces, …)
-		//   ~/.agents/...   — sandbox bind-mount target for npx skills.
-		//                     Host has these at <FASTCLAW_HOME>/users/<uid>/skills/,
-		//                     not under ~. After `ls ~/.agents/skills/<x>/` runs
-		//                     in-sandbox the model naturally calls
-		//                     read_file with the same path; that path only
-		//                     resolves inside the container.
-		if strings.HasPrefix(path, "~/.fastclaw") || strings.HasPrefix(path, "~/.agents") {
+		if path == "~" {
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return "", false
+			}
+			return home, true
+		}
+		// Clean the home-relative tail BEFORE checking reserved subtrees so
+		// `~/Documents/../.fastclaw/fastclaw.db` or `~/Documents/../.agents/...`
+		// cannot slip past the prefix guard.
+		cleanTail := filepath.ToSlash(filepath.Clean(path[2:]))
+		if cleanTail == ".." || strings.HasPrefix(cleanTail, "../") {
+			return "", false
+		}
+		if cleanTail == ".fastclaw" || strings.HasPrefix(cleanTail, ".fastclaw/") ||
+			cleanTail == ".agents" || strings.HasPrefix(cleanTail, ".agents/") {
 			return "", false
 		}
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return "", false
 		}
-		if path == "~" {
-			return home, true
+		full := filepath.Join(home, filepath.FromSlash(cleanTail))
+		if isFastClawInternalPath(full) {
+			return "", false
 		}
-		return filepath.Join(home, path[2:]), true
+		return full, true
 	}
 	if !filepath.IsAbs(path) {
 		return "", false
 	}
-	if strings.HasPrefix(path, "/Users/") || strings.HasPrefix(path, "/home/") {
-		// Refuse FastClaw-internal subpaths even when the chatter
-		// reaches them via the host-home channel. Same guard as
-		// errGlobalSkillsDirWrite, broader scope.
-		if home, err := os.UserHomeDir(); err == nil {
-			fastclawDir := filepath.Join(home, ".fastclaw")
-			if path == fastclawDir || strings.HasPrefix(path, fastclawDir+string(filepath.Separator)) {
-				return "", false
-			}
+	clean := filepath.Clean(path)
+	if strings.HasPrefix(clean, "/Users/") || strings.HasPrefix(clean, "/home/") {
+		// Refuse FastClaw-internal subpaths even when the chatter reaches them
+		// via traversal or a symlink under the host-home channel.
+		if isFastClawInternalPath(clean) {
+			return "", false
 		}
-		return path, true
+		return clean, true
 	}
 	return "", false
 }
@@ -267,6 +270,117 @@ func (r *Registry) skillStoreOwner() string {
 	return r.agentID
 }
 
+// openSkillSubtreeRoot opens an os.Root anchored at `<parentRoot>/skills`
+// while verifying that `skills` itself is not a symbolic link. Because Docker
+// sandboxes bind-mount the per-user skills dir RW at `/root/.agents/skills`,
+// every host-side read/write into it must be confined via os.Root + symlink
+// rejection so an in-sandbox `ln -s /etc /root/.agents/skills/zzr` cannot
+// escape to the host filesystem.
+func openSkillSubtreeRoot(parentRoot string, create bool) (*os.Root, error) {
+	if parentRoot == "" {
+		return nil, fmt.Errorf("no skills root configured")
+	}
+	if create {
+		if err := os.MkdirAll(parentRoot, 0o755); err != nil {
+			return nil, fmt.Errorf("create skills parent: %w", err)
+		}
+	}
+	parent, err := os.OpenRoot(parentRoot)
+	if err != nil {
+		return nil, err
+	}
+	defer parent.Close()
+
+	info, lerr := parent.Lstat("skills")
+	if errors.Is(lerr, os.ErrNotExist) {
+		if !create {
+			return nil, os.ErrNotExist
+		}
+		if mkErr := parent.Mkdir("skills", 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+			return nil, fmt.Errorf("create skills dir: %w", mkErr)
+		}
+		info, lerr = parent.Lstat("skills")
+	}
+	if lerr != nil {
+		return nil, lerr
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, errOutsideSandbox
+	}
+	return parent.OpenRoot("skills")
+}
+
+// skillSubtreeRel strips the leading "skills/" prefix from a skill-relative
+// path and rejects traversal outside the skills directory.
+func skillSubtreeRel(path string) (string, error) {
+	if filepath.IsAbs(path) {
+		return "", errOutsideSandbox
+	}
+	clean := filepath.ToSlash(filepath.Clean(path))
+	if !strings.HasPrefix(clean, "skills/") {
+		return "", errOutsideSandbox
+	}
+	rel := strings.TrimPrefix(clean, "skills/")
+	if rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+		return "", errOutsideSandbox
+	}
+	return filepath.FromSlash(rel), nil
+}
+
+// rejectSymlinksInRoot ensures no existing component along rel inside root is
+// a symbolic link. Paired with os.Root, this blocks both host escapes and
+// unexpected symlink indirection inside RW-mounted directories.
+func rejectSymlinksInRoot(root *os.Root, rel string) error {
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	cur := ""
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		if cur == "" {
+			cur = part
+		} else {
+			cur = cur + "/" + part
+		}
+		info, err := root.Lstat(cur)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return errOutsideSandbox
+		}
+	}
+	return nil
+}
+
+// readSkillFromHost reads a `skills/<name>/<rel>` file from host disk safely
+// inside `<root>/skills` via os.Root, refusing any symlink escape.
+func readSkillFromHost(root, path string) ([]byte, error) {
+	rel, err := skillSubtreeRel(path)
+	if err != nil {
+		return nil, err
+	}
+	skillsRoot, err := openSkillSubtreeRoot(root, false)
+	if err != nil {
+		return nil, err
+	}
+	defer skillsRoot.Close()
+	if err := rejectSymlinksInRoot(skillsRoot, rel); err != nil {
+		return nil, err
+	}
+	data, err := skillsRoot.ReadFile(rel)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) && strings.Contains(err.Error(), "escapes from parent") {
+			return nil, errOutsideSandbox
+		}
+		return nil, err
+	}
+	return data, nil
+}
+
 // writeSkillToHost lands a chat-created `skills/<name>/<rel>` file on
 // host disk and mirrors it to the workspace store so SkillsLoader's
 // local scan and any sibling pod's hydrate both see it. Used by the
@@ -281,14 +395,37 @@ func (r *Registry) writeSkillToHost(ctx context.Context, path, content string) (
 	if root == "" {
 		return "", fmt.Errorf("write_file: no skills root configured for path %q", path)
 	}
-	full := filepath.Join(root, filepath.Clean(path))
+	rel, err := skillSubtreeRel(path)
+	if err != nil {
+		return "", err
+	}
+	full := filepath.Join(root, "skills", rel)
 	if isGlobalSkillsPath(full) {
 		return "", errGlobalSkillsDirWrite
 	}
-	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-		return "", fmt.Errorf("create directory: %w", err)
+	if realFull, rerr := evalPathWithSymlinks(full); rerr == nil && isGlobalSkillsPath(realFull) {
+		return "", errGlobalSkillsDirWrite
 	}
-	if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+	skillsRoot, err := openSkillSubtreeRoot(root, true)
+	if err != nil {
+		return "", err
+	}
+	defer skillsRoot.Close()
+	if err := rejectSymlinksInRoot(skillsRoot, rel); err != nil {
+		return "", err
+	}
+	if parent := filepath.Dir(rel); parent != "." {
+		if err := skillsRoot.MkdirAll(parent, 0o755); err != nil {
+			if strings.Contains(err.Error(), "escapes from parent") {
+				return "", errOutsideSandbox
+			}
+			return "", fmt.Errorf("create directory: %w", err)
+		}
+	}
+	if err := skillsRoot.WriteFile(rel, []byte(content), 0o644); err != nil {
+		if strings.Contains(err.Error(), "escapes from parent") {
+			return "", errOutsideSandbox
+		}
 		return "", fmt.Errorf("write file: %w", err)
 	}
 	// Mirror to the workspace store so a sibling pod (cloud deploy)
@@ -296,8 +433,7 @@ func (r *Registry) writeSkillToHost(ctx context.Context, path, content string) (
 	// pod restart. Best-effort; failures here don't unwrite the file.
 	if r.workspaceStore != nil {
 		if owner := r.skillStoreOwner(); owner != "" {
-			rel := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(path)), "skills/")
-			parts := strings.SplitN(rel, "/", 2)
+			parts := strings.SplitN(filepath.ToSlash(rel), "/", 2)
 			if len(parts) >= 1 && parts[0] != "" {
 				skillName := parts[0]
 				skillsDir := filepath.Join(root, "skills")
@@ -402,8 +538,66 @@ func isGlobalSkillsPath(absPath string) bool {
 	return strings.HasSuffix(clean, globalSkillsDirSuffix) || strings.Contains(clean, globalSkillsDirSuffix+string(filepath.Separator))
 }
 
-// resolvePathSandboxed resolves a path and validates that it stays within
-// sandboxRoot. Returns an error when the resolved path escapes.
+// evalPathWithSymlinks resolves p to a clean absolute path with every existing
+// symlink component expanded — including dangling symlinks whose target does
+// not yet exist (which filepath.EvalSymlinks treats as ErrNotExist).
+func evalPathWithSymlinks(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	return resolveSymlinksDepth(filepath.Clean(abs), 0)
+}
+
+func resolveSymlinksDepth(abs string, depth int) (string, error) {
+	const maxSymlinkDepth = 40
+	if depth > maxSymlinkDepth {
+		return "", fmt.Errorf("too many levels of symbolic links")
+	}
+	vol := filepath.VolumeName(abs)
+	rest := strings.TrimPrefix(abs, vol)
+	isRooted := strings.HasPrefix(rest, string(filepath.Separator))
+	rest = strings.TrimPrefix(rest, string(filepath.Separator))
+
+	cur := vol
+	if isRooted {
+		cur += string(filepath.Separator)
+	}
+	if rest == "" {
+		return cur, nil
+	}
+	parts := strings.Split(rest, string(filepath.Separator))
+	for i, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		next := filepath.Join(cur, part)
+		info, err := os.Lstat(next)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return filepath.Join(append([]string{cur}, parts[i:]...)...), nil
+			}
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			target, err := os.Readlink(next)
+			if err != nil {
+				return "", err
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(cur, target)
+			}
+			remaining := filepath.Join(append([]string{filepath.Clean(target)}, parts[i+1:]...)...)
+			return resolveSymlinksDepth(filepath.Clean(remaining), depth+1)
+		}
+		cur = next
+	}
+	return cur, nil
+}
+
+// resolvePathSandboxed resolves a path and validates that both its lexical
+// path and its symlink-resolved real path stay within sandboxRoot. Returns an
+// error when the resolved path escapes (including via dangling symlinks).
 func resolvePathSandboxed(root, sandboxRoot, path string) (string, error) {
 	full := resolvePath(root, path)
 	if sandboxRoot == "" {
@@ -420,7 +614,18 @@ func resolvePathSandboxed(root, sandboxRoot, path string) (string, error) {
 	if !strings.HasPrefix(absFull, absRoot+string(filepath.Separator)) && absFull != absRoot {
 		return "", errOutsideSandbox
 	}
-	return absFull, nil
+	realRoot, err := evalPathWithSymlinks(absRoot)
+	if err != nil {
+		return "", fmt.Errorf("invalid sandbox root: %w", err)
+	}
+	realFull, err := evalPathWithSymlinks(absFull)
+	if err != nil {
+		return "", fmt.Errorf("invalid path: %w", err)
+	}
+	if !strings.HasPrefix(realFull, realRoot+string(filepath.Separator)) && realFull != realRoot {
+		return "", errOutsideSandbox
+	}
+	return realFull, nil
 }
 
 // effectiveSandboxRoot picks the bound that file ops should enforce for a
@@ -994,14 +1199,17 @@ func registerSandboxedFile(r *Registry, ex sandbox.Executor) {
 			}
 			return MetaSandboxPrefix + out, err
 		case RouteSkillStore:
-			full := filepath.Join(r.skillRoot(), filepath.Clean(args.Path))
-			if data, err := os.ReadFile(full); err == nil {
+			data, err := readSkillFromHost(r.skillRoot(), args.Path)
+			if err == nil {
 				if looksBinary(data) {
 					return binaryRefusal(args.Path, len(data)), nil
 				}
 				return string(data), nil
 			}
-			// Fall through to sandbox so pre-mounted skills under
+			if errors.Is(err, errOutsideSandbox) {
+				return "", err
+			}
+			// Fall through to sandbox on miss so pre-mounted skills under
 			// /skills/<name>/ inside the container are still reachable.
 			out, err := ex.ReadFile(ctx, args.Path)
 			if err == nil && looksBinary([]byte(out)) {

@@ -84,11 +84,11 @@ func (r *Registry) routeFor(path string, op Operation) RouteTarget {
 
 	sandboxOK := r.executor != nil
 
-	// Rule 1: cloud / hosted deploy → sandbox is mandatory for everything
-	// that doesn't fall under the stored-artifact routes above. If the
-	// operator forgot to configure one, refuse rather than silently
-	// running on the pod's host filesystem.
-	if buildinfo.IsHostedDeploy() {
+	// Rule 1: enforced sandbox (hosted deploy, FASTCLAW_SANDBOX_ENFORCE=1, or
+	// Settings → Runtime → Force sandbox) → sandbox is mandatory for everything
+	// that doesn't fall under the stored-artifact routes above. Never expose
+	// the host filesystem when the sandbox boundary is enforced.
+	if buildinfo.IsSandboxEnforced() {
 		if sandboxOK {
 			return RouteSandbox
 		}
@@ -96,11 +96,14 @@ func (r *Registry) routeFor(path string, op Operation) RouteTarget {
 	}
 
 	// Rule 2: local with sandbox configured → sandbox-first. Host disk is
-	// reachable only via explicit host-scope paths (the operator's
-	// Documents, an absolute /Users/<u>/... that's clearly NOT
-	// sandbox-internal). FastClaw internals must not be exposed through
-	// chat-facing file tools; operator maintenance should use host_exec.
+	// reachable only for admin chatters via explicit host-scope paths (the
+	// operator's Documents, an absolute /Users/<u>/... that's clearly NOT
+	// sandbox-internal). Non-admin guests and FastClaw internals never touch
+	// host FS through chat-facing file tools.
 	if sandboxOK {
+		if !r.callerIsAdmin {
+			return RouteSandbox
+		}
 		if isFastClawInternalPath(path) {
 			return RouteSandbox
 		}
@@ -138,7 +141,10 @@ func isExplicitHostScope(path string) bool {
 		return false
 	}
 	if strings.HasPrefix(path, "~/") {
-		rest := path[2:]
+		rest := filepath.ToSlash(filepath.Clean(path[2:]))
+		if rest == ".." || strings.HasPrefix(rest, "../") {
+			return false
+		}
 		for _, prefix := range hostHomeContentDirs {
 			if rest == prefix || strings.HasPrefix(rest, prefix+"/") {
 				return true
@@ -149,7 +155,8 @@ func isExplicitHostScope(path string) bool {
 	if !filepath.IsAbs(path) {
 		return false
 	}
-	if strings.HasPrefix(path, "/Users/") || strings.HasPrefix(path, "/home/") {
+	clean := filepath.Clean(path)
+	if strings.HasPrefix(clean, "/Users/") || strings.HasPrefix(clean, "/home/") {
 		return true
 	}
 	return false
@@ -170,13 +177,35 @@ var hostHomeContentDirs = []string{
 // (workspaceStore, identity store, …) and tools must not write to them
 // through the chat-facing host path or they'd corrupt internal state.
 func isFastClawInternalPath(path string) bool {
-	if strings.HasPrefix(path, "~/.fastclaw") {
-		return true
+	var absCandidate string
+	if strings.HasPrefix(path, "~/") {
+		cleanTail := filepath.ToSlash(filepath.Clean(path[2:]))
+		if cleanTail == ".fastclaw" || strings.HasPrefix(cleanTail, ".fastclaw/") {
+			return true
+		}
+		if home, err := os.UserHomeDir(); err == nil {
+			absCandidate = filepath.Join(home, filepath.FromSlash(cleanTail))
+		}
+	} else if filepath.IsAbs(path) {
+		absCandidate = filepath.Clean(path)
 	}
-	if filepath.IsAbs(path) {
-		for _, root := range fastClawInternalRoots() {
-			if path == root || strings.HasPrefix(path, root+string(filepath.Separator)) {
-				return true
+	if absCandidate == "" {
+		return false
+	}
+	candidates := []string{absCandidate}
+	if resolved, err := evalPathWithSymlinks(absCandidate); err == nil && resolved != absCandidate {
+		candidates = append(candidates, resolved)
+	}
+	for _, root := range fastClawInternalRoots() {
+		roots := []string{root}
+		if resolvedRoot, err := evalPathWithSymlinks(root); err == nil && resolvedRoot != root {
+			roots = append(roots, resolvedRoot)
+		}
+		for _, cand := range candidates {
+			for _, r := range roots {
+				if cand == r || strings.HasPrefix(cand, r+string(filepath.Separator)) {
+					return true
+				}
 			}
 		}
 	}
@@ -203,8 +232,17 @@ func fastClawInternalRoots() []string {
 //     ~/.fastclaw/users/<uid>/skills/)
 //   - /root/.agents/.. : same, via the sandbox-resolved absolute path
 func isSandboxOnlyPath(path string) bool {
-	if strings.HasPrefix(path, "~/.agents") || strings.HasPrefix(path, "/root/.agents") {
-		return true
+	if strings.HasPrefix(path, "~/") {
+		cleanTail := filepath.ToSlash(filepath.Clean(path[2:]))
+		if cleanTail == ".agents" || strings.HasPrefix(cleanTail, ".agents/") {
+			return true
+		}
+	}
+	if filepath.IsAbs(path) {
+		clean := filepath.Clean(path)
+		if clean == "/root/.agents" || strings.HasPrefix(clean, "/root/.agents/") {
+			return true
+		}
 	}
 	return false
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -60,49 +61,93 @@ func buildKey(skillName, relPath string) string {
 	return skillsKeyPrefix + "/" + skillName + "/" + rel
 }
 
-// SyncSkillUp uploads every file under <rootDir>/<skillName>/ to the
-// object store under <owner>/skills/<skillName>/. Symlinks are followed
-// (os.Lstat filter excludes them to avoid duplicating targets). Safe to
-// call after each install; existing keys are overwritten.
+// rejectSymlinksInRoot verifies that no existing component along rel inside
+// root is a symbolic link.
+func rejectSymlinksInRoot(root *os.Root, rel string) error {
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	cur := ""
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		if cur == "" {
+			cur = part
+		} else {
+			cur = cur + "/" + part
+		}
+		info, err := root.Lstat(cur)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("skills: symlink %q is not allowed", rel)
+		}
+	}
+	return nil
+}
+
+// SyncSkillUp uploads every regular file under <rootDir>/<skillName>/ to the
+// object store under <owner>/skills/<skillName>/. Symlinks (including a
+// symlinked skill directory) are rejected / skipped so a sandbox with RW
+// access to the user's skills dir cannot mirror host files into the store.
 func SyncSkillUp(ctx context.Context, ws workspace.Store, owner, skillName, rootDir string) error {
 	if ws == nil {
 		return nil // no object store configured — nothing to mirror
 	}
-	skillDir := filepath.Join(rootDir, skillName)
-	info, err := os.Stat(skillDir)
+	if skillName == "" || skillName == "." || skillName == ".." || strings.ContainsAny(skillName, `/\`) {
+		return fmt.Errorf("invalid skill name %q", skillName)
+	}
+	dirRoot, err := os.OpenRoot(rootDir)
 	if err != nil {
-		return fmt.Errorf("stat skill dir %s: %w", skillDir, err)
+		return fmt.Errorf("open skills dir %s: %w", rootDir, err)
 	}
-	if !info.IsDir() {
-		return fmt.Errorf("skill path %s is not a directory", skillDir)
+	defer dirRoot.Close()
+
+	info, err := dirRoot.Lstat(skillName)
+	if err != nil {
+		return fmt.Errorf("stat skill dir %s: %w", filepath.Join(rootDir, skillName), err)
 	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("skill path %s is not a directory", filepath.Join(rootDir, skillName))
+	}
+	skillRoot, err := dirRoot.OpenRoot(skillName)
+	if err != nil {
+		return fmt.Errorf("open skill dir %s: %w", filepath.Join(rootDir, skillName), err)
+	}
+	defer skillRoot.Close()
 
 	uploaded := 0
-	walkErr := filepath.Walk(skillDir, func(path string, info os.FileInfo, walkErr error) error {
+	walkErr := fs.WalkDir(skillRoot.FS(), ".", func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		if info.IsDir() {
+		if d.IsDir() {
 			return nil
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return nil // skip symlinks
+		if d.Type()&fs.ModeSymlink != 0 || !d.Type().IsRegular() {
+			return nil // skip symlinks and special files
 		}
-		rel, relErr := filepath.Rel(skillDir, path)
-		if relErr != nil {
-			return relErr
+		if err := rejectSymlinksInRoot(skillRoot, p); err != nil {
+			return nil
 		}
-		f, openErr := os.Open(path)
+		finfo, infoErr := d.Info()
+		if infoErr != nil {
+			return infoErr
+		}
+		f, openErr := skillRoot.Open(p)
 		if openErr != nil {
 			return openErr
 		}
 		defer f.Close()
 
-		key := buildKey(skillName, rel)
+		key := buildKey(skillName, p)
 		// Skills live in the agent-shared scope (project + session both
 		// empty) so every chat of an agent sees the same set; per-scope
 		// subtrees are reserved for chat artifacts.
-		if putErr := ws.Put(ctx, owner, "", "", key, f, info.Size(), ""); putErr != nil {
+		if putErr := ws.Put(ctx, owner, "", "", key, f, finfo.Size(), ""); putErr != nil {
 			return fmt.Errorf("put %s: %w", key, putErr)
 		}
 		uploaded++
@@ -151,14 +196,20 @@ func MirrorSkillsUp(ctx context.Context, ws workspace.Store, owner, rootDir stri
 		// Missing local dir == nothing to mirror; not an error.
 		return nil
 	}
+	dirRoot, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return nil
+	}
+	defer dirRoot.Close()
+
 	uploaded := 0
 	for _, e := range entries {
-		if !e.IsDir() || remoteSkills[e.Name()] {
+		if !e.IsDir() || e.Type()&os.ModeSymlink != 0 || remoteSkills[e.Name()] {
 			continue
 		}
-		// Only upload dirs that look fully installed. Without this guard
-		// a concurrent npx install could push a half-written tree.
-		if _, statErr := os.Stat(filepath.Join(rootDir, e.Name(), "SKILL.md")); statErr != nil {
+		// Only upload dirs that look fully installed (and aren't symlinks).
+		mdRel := filepath.Join(e.Name(), "SKILL.md")
+		if info, statErr := dirRoot.Lstat(mdRel); statErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 			continue
 		}
 		if upErr := SyncSkillUp(ctx, ws, owner, e.Name(), rootDir); upErr != nil {
@@ -230,6 +281,15 @@ func HydrateSkillsDown(ctx context.Context, ws workspace.Store, owner, rootDir s
 	}
 	prefix := skillsKeyPrefix + "/"
 
+	if err := os.MkdirAll(rootDir, 0o755); err != nil {
+		return fmt.Errorf("mkdir %s: %w", rootDir, err)
+	}
+	dirRoot, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return fmt.Errorf("open skills dir %s: %w", rootDir, err)
+	}
+	defer dirRoot.Close()
+
 	// Remote view: which skill-name directories exist in the store.
 	remoteSkills := make(map[string]bool)
 	fetched := 0
@@ -238,13 +298,21 @@ func HydrateSkillsDown(ctx context.Context, ws workspace.Store, owner, rootDir s
 			continue
 		}
 		rest := strings.TrimPrefix(o.Path, prefix)
+		cleanRel := filepath.Clean(filepath.FromSlash(rest))
+		if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) || filepath.IsAbs(cleanRel) {
+			continue
+		}
 		slash := strings.IndexByte(rest, '/')
 		if slash > 0 {
 			remoteSkills[rest[:slash]] = true
 		}
 
-		target := filepath.Join(rootDir, filepath.FromSlash(rest))
-		if existing, statErr := os.Stat(target); statErr == nil && !existing.IsDir() {
+		if err := rejectSymlinksInRoot(dirRoot, cleanRel); err != nil {
+			slog.Warn("hydrate skill: refusing symlink path",
+				"owner", owner, "path", cleanRel, "error", err)
+			continue
+		}
+		if existing, statErr := dirRoot.Lstat(cleanRel); statErr == nil && !existing.IsDir() {
 			// Same size → already hydrated. We overwrite remote keys on
 			// every install so size changes when content does; true
 			// checksum match would need an extra HEAD/ETag and is rarely
@@ -253,8 +321,10 @@ func HydrateSkillsDown(ctx context.Context, ws workspace.Store, owner, rootDir s
 				continue
 			}
 		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return fmt.Errorf("mkdir %s: %w", filepath.Dir(target), err)
+		if parent := filepath.Dir(cleanRel); parent != "." {
+			if err := dirRoot.MkdirAll(parent, 0o755); err != nil {
+				return fmt.Errorf("mkdir %s: %w", filepath.Join(rootDir, parent), err)
+			}
 		}
 		rc, err := ws.Get(ctx, owner, "", "", o.Path)
 		if err != nil {
@@ -263,15 +333,15 @@ func HydrateSkillsDown(ctx context.Context, ws workspace.Store, owner, rootDir s
 			}
 			return fmt.Errorf("get %s: %w", o.Path, err)
 		}
-		f, err := os.Create(target)
+		f, err := dirRoot.Create(cleanRel)
 		if err != nil {
 			rc.Close()
-			return fmt.Errorf("create %s: %w", target, err)
+			return fmt.Errorf("create %s: %w", filepath.Join(rootDir, cleanRel), err)
 		}
 		if _, err := io.Copy(f, rc); err != nil {
 			f.Close()
 			rc.Close()
-			return fmt.Errorf("copy %s: %w", target, err)
+			return fmt.Errorf("copy %s: %w", filepath.Join(rootDir, cleanRel), err)
 		}
 		f.Close()
 		rc.Close()
@@ -299,13 +369,13 @@ func HydrateSkillsDown(ctx context.Context, ws workspace.Store, owner, rootDir s
 	removed := 0
 	if entries, err := os.ReadDir(rootDir); err == nil && len(remoteSkills) > 0 {
 		for _, e := range entries {
-			if !e.IsDir() {
+			if !e.IsDir() || e.Type()&os.ModeSymlink != 0 {
 				continue
 			}
 			if remoteSkills[e.Name()] || keep[e.Name()] {
 				continue
 			}
-			if err := os.RemoveAll(filepath.Join(rootDir, e.Name())); err != nil {
+			if err := dirRoot.RemoveAll(e.Name()); err != nil {
 				slog.Warn("failed to prune stale local skill",
 					"owner", owner, "skill", e.Name(), "error", err)
 				continue

@@ -276,12 +276,16 @@ func (s *DockerSandbox) Create() error {
 	}
 	mounted := make(map[string]bool)
 	for _, dir := range dirs {
-		entries, err := os.ReadDir(dir)
+		realDir, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			continue
+		}
+		entries, err := os.ReadDir(realDir)
 		if err != nil {
 			continue
 		}
 		for _, e := range entries {
-			if !e.IsDir() {
+			if !e.IsDir() || e.Type()&os.ModeSymlink != 0 {
 				continue
 			}
 			// Dedupe by container path. Earlier dirs win (per-agent
@@ -289,9 +293,13 @@ func (s *DockerSandbox) Create() error {
 			if mounted[e.Name()] {
 				continue
 			}
+			host := filepath.Join(realDir, e.Name())
+			realHost, err := filepath.EvalSymlinks(host)
+			if err != nil || !strings.HasPrefix(realHost, realDir+string(filepath.Separator)) {
+				continue
+			}
 			mounted[e.Name()] = true
-			host := filepath.Join(dir, e.Name())
-			args = appendSkillMounts(args, host, "/skills/"+e.Name())
+			args = appendSkillMounts(args, realHost, "/skills/"+e.Name())
 		}
 	}
 
@@ -304,7 +312,9 @@ func (s *DockerSandbox) Create() error {
 	// fails inside sandbox" instead of "sandbox refuses to start".
 	if s.userSkillsHostDir != "" {
 		if err := os.MkdirAll(s.userSkillsHostDir, 0o755); err == nil {
-			args = append(args, "-v", fmt.Sprintf("%s:/root/.agents/skills:rw", s.userSkillsHostDir))
+			if info, lerr := os.Lstat(s.userSkillsHostDir); lerr == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+				args = append(args, "-v", fmt.Sprintf("%s:/root/.agents/skills:rw", s.userSkillsHostDir))
+			}
 		}
 	}
 
@@ -389,16 +399,35 @@ func (s *DockerSandbox) Create() error {
 // whole-dir mount so the skill still works — a rare path where the
 // manifest isn't hidden, but a broken skill is worse than a hidden one.
 func appendSkillMounts(args []string, hostSkillDir, containerDir string) []string {
-	entries, err := os.ReadDir(hostSkillDir)
+	info, lerr := os.Lstat(hostSkillDir)
+	if lerr != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return args
+	}
+	realSkillDir, err := filepath.EvalSymlinks(hostSkillDir)
 	if err != nil {
-		return append(args, "-v", fmt.Sprintf("%s:%s:ro", hostSkillDir, containerDir))
+		return args
+	}
+	entries, err := os.ReadDir(realSkillDir)
+	if err != nil {
+		return append(args, "-v", fmt.Sprintf("%s:%s:ro", realSkillDir, containerDir))
 	}
 	for _, e := range entries {
 		if e.Name() == "SKILL.md" {
 			continue
 		}
-		src := filepath.Join(hostSkillDir, e.Name())
-		args = append(args, "-v", fmt.Sprintf("%s:%s/%s:ro", src, containerDir, e.Name()))
+		// Never bind-mount symlinks: Docker resolves symlinks on the host, so
+		// a symlink planted inside an owner's RW-mounted skills directory
+		// would bind arbitrary host paths into /skills/<name>/ on the next
+		// container start.
+		if e.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		src := filepath.Join(realSkillDir, e.Name())
+		realSrc, err := filepath.EvalSymlinks(src)
+		if err != nil || !strings.HasPrefix(realSrc, realSkillDir+string(filepath.Separator)) {
+			continue
+		}
+		args = append(args, "-v", fmt.Sprintf("%s:%s/%s:ro", realSrc, containerDir, e.Name()))
 	}
 	return args
 }
