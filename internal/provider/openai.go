@@ -121,10 +121,11 @@ func toAPIMessagesEcho(msgs []Message, echoReasoning bool) []json.RawMessage {
 
 		// For assistant messages with cached raw JSON, use it directly
 		// to guarantee prompt cache hits (byte-identical prefix) —
-		// unless the cached message has orphan tool_calls, in which
-		// case rebuild it without them.
+		// unless the cached message has orphan tool_calls, is not an
+		// OpenAI message (e.g. an Anthropic thinking block stored in
+		// RawAssistant), or omits any tool_calls present on m.
 		if m.Role == "assistant" && len(m.RawAssistant) > 0 && !orphanAssistant[i] {
-			if raw := replayAssistant(m.RawAssistant); raw != nil {
+			if raw := replayAssistant(m); raw != nil {
 				if echoReasoning {
 					raw = withReasoningContent(raw)
 				}
@@ -141,8 +142,8 @@ func toAPIMessagesEcho(msgs []Message, echoReasoning bool) []json.RawMessage {
 		if m.Role == "assistant" && m.Thinking != "" {
 			am.ReasoningContent = m.Thinking
 		}
-		if !orphanAssistant[i] {
-			am.ToolCalls = m.ToolCalls
+		if m.Role == "assistant" && !orphanAssistant[i] {
+			am.ToolCalls = normalizeOpenAIToolCalls(assistantToolCalls(m))
 		}
 		if len(m.ContentParts) > 0 {
 			am.Content, _ = json.Marshal(m.ContentParts)
@@ -176,19 +177,82 @@ func withoutRolelessMessages(msgs []Message) []Message {
 	return msgs
 }
 
-// The stored message identifies this as an assistant turn. Preserve its raw
-// fields, including any legacy tool calls stored only in the cached payload.
-func replayAssistant(raw json.RawMessage) json.RawMessage {
+// replayAssistant returns a wire-safe OpenAI assistant message built from
+// m.RawAssistant, or nil if the caller should rebuild from m's structured
+// fields instead.
+//
+// Two cases must fall back to rebuilding from m:
+//  1. Non-OpenAI payloads stored in RawAssistant — notably Anthropic's
+//     thinking block `{"type":"thinking","thinking":...,"signature":...}`
+//     persisted by AnthropicProvider / streamChatToResponse. Stamping
+//     `"role":"assistant"` onto it drops m.Content and m.ToolCalls, which
+//     leaves the following role:"tool" messages without matching tool_use
+//     blocks when the session runs on an OpenAI-compatible relay in front
+//     of Claude.
+//  2. Cached payloads whose tool_calls omit any ID in m.ToolCalls or have
+//     empty type/arguments that relays reject or skip when translating to
+//     Anthropic tool_use blocks.
+func replayAssistant(m Message) json.RawMessage {
 	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+	if err := json.Unmarshal(m.RawAssistant, &obj); err != nil || obj == nil {
 		return nil
 	}
+	if _, hasType := obj["type"]; hasType {
+		return nil
+	}
+	var rawCalls []ToolCall
+	if rawTC, ok := obj["tool_calls"]; ok && len(rawTC) > 0 && string(rawTC) != "null" {
+		if err := json.Unmarshal(rawTC, &rawCalls); err != nil {
+			return nil
+		}
+		for _, tc := range rawCalls {
+			if tc.Type == "" || strings.TrimSpace(tc.Function.Arguments) == "" {
+				return nil
+			}
+		}
+	}
+	if len(m.ToolCalls) > 0 {
+		if len(rawCalls) != len(m.ToolCalls) {
+			return nil
+		}
+		have := make(map[string]bool, len(rawCalls))
+		for _, tc := range rawCalls {
+			if tc.ID != "" {
+				have[tc.ID] = true
+			}
+		}
+		for _, want := range m.ToolCalls {
+			if want.ID != "" && !have[want.ID] {
+				return nil
+			}
+		}
+	}
 	if string(obj["role"]) == `"assistant"` {
-		return raw
+		return m.RawAssistant
 	}
 	obj["role"] = json.RawMessage(`"assistant"`)
 	repaired, _ := json.Marshal(obj)
 	return repaired
+}
+
+// normalizeOpenAIToolCalls ensures replayed tool calls always carry a valid
+// type ("function") and JSON object arguments ("{}") so OpenAI-to-Anthropic
+// relays never skip or reject a tool_use block while keeping its tool_result.
+func normalizeOpenAIToolCalls(tcs []ToolCall) []ToolCall {
+	if len(tcs) == 0 {
+		return nil
+	}
+	out := make([]ToolCall, len(tcs))
+	for i, tc := range tcs {
+		if tc.Type == "" {
+			tc.Type = "function"
+		}
+		if strings.TrimSpace(tc.Function.Arguments) == "" {
+			tc.Function.Arguments = "{}"
+		}
+		out[i] = tc
+	}
+	return out
 }
 
 // needsReasoningEcho reports whether the upstream is (likely) a thinking-
@@ -321,31 +385,37 @@ func isStoppedPad(m Message) bool {
 	return strings.HasPrefix(m.Content, "(stopped — ")
 }
 
-// assistantToolCallIDs extracts tool_call IDs from a stored assistant
-// Message, checking both the parsed ToolCalls field and tool_calls
-// embedded in the raw JSON (older sessions that streamed the message
-// only carry the IDs inside RawAssistant).
-func assistantToolCallIDs(m Message) []string {
+// assistantToolCalls extracts tool calls from a stored assistant Message,
+// checking both the parsed ToolCalls field and tool_calls embedded in the
+// raw JSON (older sessions that streamed the message only carry them inside
+// RawAssistant). Shared by findOrphanToolCalls, toAPIMessagesEcho, and
+// toAnthropicMessages so orphan detection and wire emission always agree.
+func assistantToolCalls(m Message) []ToolCall {
 	if len(m.ToolCalls) > 0 {
-		ids := make([]string, 0, len(m.ToolCalls))
-		for _, tc := range m.ToolCalls {
-			ids = append(ids, tc.ID)
-		}
-		return ids
+		return m.ToolCalls
 	}
 	if len(m.RawAssistant) == 0 {
 		return nil
 	}
 	var raw struct {
-		ToolCalls []struct {
-			ID string `json:"id"`
-		} `json:"tool_calls"`
+		ToolCalls []ToolCall `json:"tool_calls"`
 	}
 	if err := json.Unmarshal(m.RawAssistant, &raw); err != nil || len(raw.ToolCalls) == 0 {
 		return nil
 	}
-	ids := make([]string, 0, len(raw.ToolCalls))
-	for _, tc := range raw.ToolCalls {
+	return raw.ToolCalls
+}
+
+// assistantToolCallIDs extracts tool_call IDs from a stored assistant
+// Message, checking both the parsed ToolCalls field and tool_calls
+// embedded in the raw JSON.
+func assistantToolCallIDs(m Message) []string {
+	tcs := assistantToolCalls(m)
+	if len(tcs) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(tcs))
+	for _, tc := range tcs {
 		ids = append(ids, tc.ID)
 	}
 	return ids
@@ -817,7 +887,11 @@ func orderedToolCalls(m map[int]*ToolCall) []ToolCall {
 	sort.Ints(keys)
 	out := make([]ToolCall, 0, len(keys))
 	for _, k := range keys {
-		out = append(out, *m[k])
+		tc := *m[k]
+		if tc.Type == "" {
+			tc.Type = "function"
+		}
+		out = append(out, tc)
 	}
 	return out
 }

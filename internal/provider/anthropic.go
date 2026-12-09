@@ -149,37 +149,42 @@ func toAnthropicMessages(msgs []Message) (string, []anthropicMessage) {
 		// Assistant messages with tool calls. orphanAssistant flags
 		// the message whose tool_calls have no matching tool_result
 		// run — emit text-only in that case so the API doesn't reject
-		// the request for a dangling tool_use.
-		if m.Role == "assistant" && len(m.ToolCalls) > 0 && !orphanAssistant[i] {
-			var blocks []interface{}
-			if tb := thinkingBlockFor(m); tb != nil {
-				blocks = append(blocks, tb)
+		// the request for a dangling tool_use. Use assistantToolCalls
+		// (the same helper findOrphanToolCalls uses) so legacy
+		// RawAssistant-only tool_calls also emit tool_use blocks
+		// whenever their tool replies are kept.
+		if m.Role == "assistant" && !orphanAssistant[i] {
+			if tcs := assistantToolCalls(m); len(tcs) > 0 {
+				var blocks []interface{}
+				if tb := thinkingBlockFor(m); tb != nil {
+					blocks = append(blocks, tb)
+				}
+				if m.Content != "" {
+					blocks = append(blocks, map[string]interface{}{
+						"type": "text",
+						"text": m.Content,
+					})
+				}
+				for _, tc := range tcs {
+					// Anthropic rejects tool_use blocks whose input isn't a
+					// JSON object — `Arguments` can land here as "" (model
+					// streamed a tool_use with empty input and no
+					// input_json_delta events ever fired), as `null`, or as
+					// a bare value like a string. Coerce all of those to an
+					// empty object so the historical message replays
+					// successfully. Real inputs round-trip unchanged.
+					input := parseToolInput(tc.Function.Arguments)
+					blocks = append(blocks, map[string]interface{}{
+						"type":  "tool_use",
+						"id":    tc.ID,
+						"name":  tc.Function.Name,
+						"input": input,
+					})
+				}
+				am.Content, _ = json.Marshal(blocks)
+				out = append(out, am)
+				continue
 			}
-			if m.Content != "" {
-				blocks = append(blocks, map[string]interface{}{
-					"type": "text",
-					"text": m.Content,
-				})
-			}
-			for _, tc := range m.ToolCalls {
-				// Anthropic rejects tool_use blocks whose input isn't a
-				// JSON object — `Arguments` can land here as "" (model
-				// streamed a tool_use with empty input and no
-				// input_json_delta events ever fired), as `null`, or as
-				// a bare value like a string. Coerce all of those to an
-				// empty object so the historical message replays
-				// successfully. Real inputs round-trip unchanged.
-				input := parseToolInput(tc.Function.Arguments)
-				blocks = append(blocks, map[string]interface{}{
-					"type":  "tool_use",
-					"id":    tc.ID,
-					"name":  tc.Function.Name,
-					"input": input,
-				})
-			}
-			am.Content, _ = json.Marshal(blocks)
-			out = append(out, am)
-			continue
 		}
 
 		// Regular text content
