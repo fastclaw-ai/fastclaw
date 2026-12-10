@@ -1960,7 +1960,7 @@ func (a *Agent) handlePlanMode(ctx context.Context, msg bus.InboundMessage) stri
 	if catalog != "" {
 		messages = append(messages, provider.Message{Role: "system", Content: catalog})
 	}
-	messages = append(messages, withConversationGapContext(modelMessagesWithRecentImages(sess.GetMessages()))...)
+	messages = append(messages, withConversationGapContext(withoutTurnErrorMessages(modelMessagesWithRecentImages(sess.GetMessages())))...)
 	if a.piiScrubEnabled {
 		messages = privacy.ScrubMessages(messages)
 	}
@@ -2619,7 +2619,7 @@ func (a *Agent) handleMessage(ctx context.Context, msg bus.InboundMessage) strin
 	if reminder := renderChatbotPersistenceReminder(a.promptMode, a.displayName, chatterMem.LoadUserFile(), chatterMem.LoadMemory()); reminder != "" {
 		messages = append(messages, provider.Message{Role: "system", Content: reminder})
 	}
-	messages = append(messages, withConversationGapContext(modelMessagesWithRecentImages(sessionMsgs))...)
+	messages = append(messages, withConversationGapContext(withoutTurnErrorMessages(modelMessagesWithRecentImages(sessionMsgs)))...)
 
 	toolDefs := withoutGroupSideChannels(a.registry.DefinitionsForMode(builtinAllowForMode(a.promptMode)), msg)
 
@@ -3501,7 +3501,7 @@ func (a *Agent) HandleMessageStream(ctx context.Context, msg bus.InboundMessage)
 	if reminder := renderChatbotPersistenceReminder(a.promptMode, a.displayName, chatterMem.LoadUserFile(), chatterMem.LoadMemory()); reminder != "" {
 		messages = append(messages, provider.Message{Role: "system", Content: reminder})
 	}
-	messages = append(messages, withConversationGapContext(modelMessagesWithRecentImages(sessionMsgs))...)
+	messages = append(messages, withConversationGapContext(withoutTurnErrorMessages(modelMessagesWithRecentImages(sessionMsgs)))...)
 
 	toolDefs := withoutGroupSideChannels(a.registry.DefinitionsForMode(builtinAllowForMode(a.promptMode)), msg)
 
