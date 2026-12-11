@@ -499,10 +499,11 @@ func (p *AnthropicProvider) ChatStream(ctx context.Context, messages []Message, 
 	reader := NewStreamReader(ch)
 
 	go func() {
-		defer resp.Body.Close()
+		body := wrapStreamIdleTimeout(resp.Body)
+		defer body.Close()
 		defer close(ch)
 
-		scanner := bufio.NewScanner(resp.Body)
+		scanner := bufio.NewScanner(body)
 		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 
 		type blockState struct {
@@ -516,13 +517,17 @@ func (p *AnthropicProvider) ChatStream(ctx context.Context, messages []Message, 
 		blocks := make(map[int]*blockState)
 		var usage Usage
 		truncated := false
+		sawStop := false
 
 		for scanner.Scan() {
 			line := scanner.Text()
-			if !strings.HasPrefix(line, "data: ") {
+			if !strings.HasPrefix(line, "data:") {
 				continue
 			}
-			data := strings.TrimPrefix(line, "data: ")
+			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if data == "" {
+				continue
+			}
 
 			var event anthropicSSEEvent
 			if err := json.Unmarshal([]byte(data), &event); err != nil {
@@ -589,7 +594,22 @@ func (p *AnthropicProvider) ChatStream(ctx context.Context, messages []Message, 
 					}
 				}
 
+			case "error":
+				var errEvt struct {
+					Error struct {
+						Type    string `json:"type"`
+						Message string `json:"message"`
+					} `json:"error"`
+				}
+				if json.Unmarshal([]byte(data), &errEvt) == nil && (errEvt.Error.Message != "" || errEvt.Error.Type != "") {
+					reader.SetErr(fmt.Errorf("API stream error (%s): %s", errEvt.Error.Type, errEvt.Error.Message))
+				} else {
+					reader.SetErr(fmt.Errorf("API stream error: %s", data))
+				}
+				return
+
 			case "message_stop":
+				sawStop = true
 				var toolCalls []ToolCall
 				var thinkingText, thinkingSig string
 				for i := 0; i < len(blocks); i++ {
@@ -633,6 +653,8 @@ func (p *AnthropicProvider) ChatStream(ctx context.Context, messages []Message, 
 
 		if err := scanner.Err(); err != nil {
 			reader.SetErr(fmt.Errorf("read stream: %w", err))
+		} else if !sawStop && ctx.Err() == nil {
+			reader.SetErr(fmt.Errorf("read stream: ended before message_stop: %w", io.ErrUnexpectedEOF))
 		}
 	}()
 
@@ -659,10 +681,13 @@ func (p *AnthropicProvider) parseSSE(body io.Reader) (*Response, error) {
 
 	for scanner.Scan() {
 		line := scanner.Text()
-		if !strings.HasPrefix(line, "data: ") {
+		if !strings.HasPrefix(line, "data:") {
 			continue
 		}
-		data := strings.TrimPrefix(line, "data: ")
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "" {
+			continue
+		}
 
 		var event anthropicSSEEvent
 		if err := json.Unmarshal([]byte(data), &event); err != nil {
@@ -719,6 +744,18 @@ func (p *AnthropicProvider) parseSSE(body io.Reader) (*Response, error) {
 					}
 				}
 			}
+
+		case "error":
+			var errEvt struct {
+				Error struct {
+					Type    string `json:"type"`
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if json.Unmarshal([]byte(data), &errEvt) == nil && (errEvt.Error.Message != "" || errEvt.Error.Type != "") {
+				return nil, fmt.Errorf("API stream error (%s): %s", errEvt.Error.Type, errEvt.Error.Message)
+			}
+			return nil, fmt.Errorf("API stream error: %s", data)
 
 		case "message_stop":
 			// Done

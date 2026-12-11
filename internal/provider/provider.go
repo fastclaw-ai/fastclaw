@@ -3,8 +3,11 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -36,6 +39,43 @@ func newLLMHTTPClient() *http.Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.ResponseHeaderTimeout = 180 * time.Second
 	return &http.Client{Transport: tr}
+}
+
+// streamIdleTimeout bounds how long an open LLM SSE stream may sit completely
+// silent between reads before being torn down. ResponseHeaderTimeout only
+// guards until the 200 OK headers arrive; without an idle read bound a
+// half-open upstream proxy hangs scanner.Scan() forever and wedges the
+// session's turn lock. A var so unit tests can shrink it.
+var streamIdleTimeout = 180 * time.Second
+
+type idleTimeoutReadCloser struct {
+	rc       io.ReadCloser
+	timeout  time.Duration
+	timedOut atomic.Bool
+}
+
+func wrapStreamIdleTimeout(rc io.ReadCloser) *idleTimeoutReadCloser {
+	return &idleTimeoutReadCloser{rc: rc, timeout: streamIdleTimeout}
+}
+
+func (r *idleTimeoutReadCloser) Read(p []byte) (int, error) {
+	if r.timeout <= 0 {
+		return r.rc.Read(p)
+	}
+	timer := time.AfterFunc(r.timeout, func() {
+		r.timedOut.Store(true)
+		_ = r.rc.Close()
+	})
+	n, err := r.rc.Read(p)
+	timer.Stop()
+	if err != nil && r.timedOut.Load() {
+		return n, fmt.Errorf("stream idle timeout after %s: %w", r.timeout, context.DeadlineExceeded)
+	}
+	return n, err
+}
+
+func (r *idleTimeoutReadCloser) Close() error {
+	return r.rc.Close()
 }
 
 // Origin tags a Message that was produced by the runtime rather than a

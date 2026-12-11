@@ -527,23 +527,51 @@ func (p *OpenAIProvider) ChatStream(ctx context.Context, messages []Message, too
 	reader := NewStreamReader(ch)
 
 	go func() {
-		defer resp.Body.Close()
+		body := wrapStreamIdleTimeout(resp.Body)
+		defer body.Close()
 		defer close(ch)
 
-		scanner := bufio.NewScanner(resp.Body)
+		scanner := bufio.NewScanner(body)
 		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 
 		toolCalls := make(map[int]*ToolCall)
 		var contentBuilder, reasoningBuilder strings.Builder
 		var usage Usage
 		truncated := false
+		sawFinishReason := false
+
+		emitDone := func() {
+			tcs := orderedToolCalls(toolCalls)
+			reasoning := reasoningBuilder.String()
+			rawMsg := apiMessage{
+				Role:             "assistant",
+				ToolCalls:        tcs,
+				ReasoningContent: reasoning,
+			}
+			rawMsg.Content, _ = json.Marshal(contentBuilder.String())
+			raw, _ := json.Marshal(rawMsg)
+			select {
+			case ch <- StreamChunk{
+				ToolCalls:    tcs,
+				Done:         true,
+				Thinking:     reasoning,
+				Usage:        usage,
+				RawAssistant: raw,
+				Truncated:    truncated,
+			}:
+			case <-ctx.Done():
+			}
+		}
 
 		for scanner.Scan() {
 			line := scanner.Text()
-			if !strings.HasPrefix(line, "data: ") {
+			if !strings.HasPrefix(line, "data:") {
 				continue
 			}
-			data := strings.TrimPrefix(line, "data: ")
+			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if data == "" {
+				continue
+			}
 			if data == "[DONE]" {
 				// Send final chunk with accumulated tool calls and a
 				// fully-formed RawAssistant. DeepSeek thinking mode
@@ -561,26 +589,7 @@ func (p *OpenAIProvider) ChatStream(ctx context.Context, messages []Message, too
 				// tool_calls) followed by tool replies, and OpenAI
 				// 400s with "Messages with role 'tool' must be a
 				// response to a preceding message with 'tool_calls'".
-				tcs := orderedToolCalls(toolCalls)
-				reasoning := reasoningBuilder.String()
-				rawMsg := apiMessage{
-					Role:             "assistant",
-					ToolCalls:        tcs,
-					ReasoningContent: reasoning,
-				}
-				rawMsg.Content, _ = json.Marshal(contentBuilder.String())
-				raw, _ := json.Marshal(rawMsg)
-				select {
-				case ch <- StreamChunk{
-					ToolCalls:    tcs,
-					Done:         true,
-					Thinking:     reasoning,
-					Usage:        usage,
-					RawAssistant: raw,
-					Truncated:    truncated,
-				}:
-				case <-ctx.Done():
-				}
+				emitDone()
 				return
 			}
 
@@ -601,8 +610,11 @@ func (p *OpenAIProvider) ChatStream(ctx context.Context, messages []Message, too
 				continue
 			}
 
-			if chunk.Choices[0].FinishReason == "length" {
-				truncated = true
+			if chunk.Choices[0].FinishReason != "" {
+				sawFinishReason = true
+				if chunk.Choices[0].FinishReason == "length" {
+					truncated = true
+				}
 			}
 			delta := chunk.Choices[0].Delta
 
@@ -649,6 +661,13 @@ func (p *OpenAIProvider) ChatStream(ctx context.Context, messages []Message, too
 
 		if err := scanner.Err(); err != nil {
 			reader.SetErr(fmt.Errorf("read stream: %w", err))
+		} else if sawFinishReason {
+			// Some OpenAI-compatible gateways close cleanly after sending
+			// finish_reason without emitting a trailing `data: [DONE]`.
+			// Flush the accumulated Done chunk so tool_calls aren't dropped.
+			emitDone()
+		} else if ctx.Err() == nil {
+			reader.SetErr(fmt.Errorf("read stream: ended before completion: %w", io.ErrUnexpectedEOF))
 		}
 	}()
 

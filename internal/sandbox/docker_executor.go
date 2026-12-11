@@ -93,6 +93,12 @@ func (d *DockerExecutor) Exec(ctx context.Context, command string, timeout time.
 	if execCtx.Err() == nil {
 		_, _ = d.sb.Exec(context.Background(),
 			fmt.Sprintf("rm -f %s", shellQuote(pgidFile)), "")
+	} else if err != nil && timeout > 0 && errors.Is(execCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+		return out, fmt.Errorf(
+			"command timed out after %s and its process group was killed. "+
+				"Partial output above (if any) is all it produced. "+
+				"Re-run with a larger `timeout` (e.g. 600) or split heavy rendering/builds into smaller steps",
+			timeout)
 	}
 	return out, err
 }

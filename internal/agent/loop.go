@@ -1710,7 +1710,10 @@ func renderChannelHints(msg bus.InboundMessage, splitEnabled bool) string {
 		"introductions, and generic offers to do more — say the few things that " +
 		"matter instead of cataloguing everything. Keep code blocks, tables, " +
 		"long quotes, and tightly coupled structured content together in one " +
-		"bubble; only split their conversational framing."
+		"bubble; only split their conversational framing. Only end without a " +
+		"tool call once the task is actually finished or you need the user's " +
+		"input — never stop mid-task with a \"working on it / give me a few " +
+		"minutes\" bubble."
 }
 
 // isIMChannel returns true for channels with single-message-per-bubble
@@ -2114,7 +2117,20 @@ var apiErrorStatusRe = regexp.MustCompile(`API error (\d{3})\b`)
 // EOF, header or read timeouts, a stream that died mid-way) are
 // transient by nature; with a status, only 408/409/425/429 and 5xx are.
 func isRetryableLLMError(err error) bool {
-	m := apiErrorStatusRe.FindStringSubmatch(err.Error())
+	msg := err.Error()
+	// Anthropic SSE stream error events (e.g. "API stream error (invalid_request_error): ...")
+	// carry an error type instead of an HTTP status. Client/auth errors are
+	// permanent; overloaded_error / api_error / rate_limit_error are transient.
+	if strings.Contains(msg, "API stream error (") {
+		lower := strings.ToLower(msg)
+		for _, perm := range []string{"invalid_request_error", "authentication_error", "permission_error", "not_found_error", "request_too_large"} {
+			if strings.Contains(lower, perm) {
+				return false
+			}
+		}
+		return true
+	}
+	m := apiErrorStatusRe.FindStringSubmatch(msg)
 	if m == nil {
 		return true
 	}
@@ -2129,17 +2145,173 @@ func isRetryableLLMError(err error) bool {
 	}
 }
 
-// sameToolFailStreakLimit and softDeadlineFraction gate the two stall-
-// prevention mechanisms added per fastclaw-timeout-error-root-cause-
-// analysis.md (P0.1 / P1). sameToolFailStreakLimit is intentionally
-// tighter than the pre-existing allFailedRounds/failedRoundsLimit (3):
-// "the same tool failed twice in a row, even with different arguments"
-// is a stronger unproductive-loop signal than "some tool in the round
-// failed", and should trip sooner. softDeadlineFraction leaves ~20% of
-// the turn's wall-time budget as headroom for one more full LLM
-// round-trip + response after the wrap-up nudge fires.
-const sameToolFailStreakLimit = 2
+// sameToolFailStreakLimit, shellToolFailStreakLimit, and softDeadlineFraction
+// gate the stall-prevention mechanisms in the agent loop.
+//
+// Shell tools (exec / host_exec) legitimately hit 2-4 consecutive non-zero
+// exit codes while probing an unfamiliar container (e.g. Alpine vs Debian),
+// installing dependencies, or iterating on a script. Cutting off ALL tools
+// after just 2 shell errors broke long coding/rendering tasks mid-setup, so
+// shell tools get a higher consecutive-failure allowance while single-purpose
+// tools (web_fetch, connectors, etc.) converge faster.
+const sameToolFailStreakLimit = 3
+const shellToolFailStreakLimit = 5
 const softDeadlineFraction = 0.20
+
+func failStreakLimitForTool(toolName string) int {
+	switch toolName {
+	case "exec", tools.HostExecToolName:
+		return shellToolFailStreakLimit
+	default:
+		return sameToolFailStreakLimit
+	}
+}
+
+const maxUnfinishedHandoffRetries = 2
+
+// lastParagraph returns the final non-empty paragraph/line of s.
+func lastParagraph(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	lines := strings.Split(s, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if line := strings.TrimSpace(lines[i]); line != "" {
+			return line
+		}
+	}
+	return s
+}
+
+// looksLikeUnfinishedHandoff detects a response where the model emitted a
+// "starting now / give me a few minutes" progress line with NO tool calls.
+// In a request-response agent loop, returning text without a tool call ends
+// the turn immediately — nothing runs in the background or wakes the model up
+// later, forcing the user to ping "done yet?" to trigger every next step.
+//
+// Deliberately conservative to avoid false positives on real final answers:
+// ignores replies that ask a question, include fenced code or /workspace/
+// deliverables, or clearly report completion/failure without promising work.
+func looksLikeUnfinishedHandoff(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return false
+	}
+	// Delivering workspace artifacts or code blocks is a real answer, not a stub.
+	if strings.Contains(trimmed, "/workspace/") || strings.Contains(trimmed, "```") {
+		return false
+	}
+	tail := lastParagraph(trimmed)
+	if tail == "" {
+		return false
+	}
+	// If the model is asking the user a question, wait for the user.
+	if strings.ContainsAny(tail, "?？") || strings.HasSuffix(trimmed, "?") || strings.HasSuffix(trimmed, "？") {
+		return false
+	}
+	// Long single-paragraph essays aren't progress stubs.
+	if len([]rune(tail)) > 220 {
+		return false
+	}
+	lowerTail := strings.ToLower(tail)
+
+	// Explicit "wait / give me a few minutes / starting now" phrases always
+	// signal an unfinished handoff even if earlier text mentioned setup steps.
+	zhPatterns := []string{
+		"给我几分钟",
+		"等我几分钟",
+		"稍等几分钟",
+		"等我一下",
+		"稍等一下",
+		"请稍等",
+		"稍候",
+		"马上就好",
+		"现在开始",
+		"马上开始",
+		"开始渲染",
+		"开始生成",
+		"开始构建",
+		"开始处理",
+		"开始制作",
+		"开始执行",
+		"正在渲染",
+		"正在生成",
+		"正在构建",
+		"正在处理",
+		"正在编译",
+		"正在安装",
+		"正在下载",
+		"正在制作",
+		"完成后告诉你",
+		"做好了告诉你",
+		"好了通知你",
+		"渲染完发你",
+		"弄好发你",
+		"一会发你",
+		"稍后发你",
+	}
+	for _, p := range zhPatterns {
+		if strings.Contains(tail, p) {
+			return true
+		}
+	}
+
+	enPatterns := []string{
+		"give me a few minutes",
+		"give me a minute",
+		"give me a moment",
+		"just a moment",
+		"one moment",
+		"hold on",
+		"hang on",
+		"bear with me",
+		"i'll be right back",
+		"be right back",
+		"i'll let you know",
+		"will let you know",
+		"i'll report back",
+		"check back in",
+		"now building",
+		"now rendering",
+		"now generating",
+		"now installing",
+		"now running",
+		"now creating",
+		"now compiling",
+		"now processing",
+		"starting the render",
+		"starting render",
+		"building the frames",
+		"rendering the frames",
+		"rendering now",
+		"generating now",
+		"working on it now",
+		"let me start",
+		"let me build",
+		"let me render",
+		"let me generate",
+		"let me run",
+		"let me install",
+		"let me check",
+		"let me fix",
+	}
+	for _, p := range enPatterns {
+		if strings.Contains(lowerTail, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func unfinishedHandoffNudge() provider.Message {
+	return provider.Message{
+		Role: "system",
+		Content: "You wrote a progress update without calling any tool. In this runtime, ending a message without a tool call terminates the turn immediately — nothing will continue in the background or wake you up in a few minutes, so the user would have to message you again to make progress. " +
+			"Do NOT stop here: issue the next tool call right now and run the work to completion (increase `exec` `timeout` if needed, e.g. 600s for rendering/installs, and verify the output file exists) before giving your final reply. " +
+			"Only reply without a tool call once the task is actually finished or you genuinely need input from the user.",
+	}
+}
 
 // toolProgressInterval is how often runToolsWithProgress emits a
 // "tool_progress" heartbeat while a tool-execution round is in flight.
@@ -2634,7 +2806,7 @@ func (a *Agent) handleMessage(ctx context.Context, msg bus.InboundMessage) strin
 	// from the next LLM call so the model is forced to produce text
 	// directly instead of burning more rounds chasing dead URLs.
 	allFailedRounds := 0
-	const failedRoundsLimit = 3
+	const failedRoundsLimit = 5
 	// sameToolFailStreak / lastFailedToolName track "the same tool
 	// failed N times in a row, regardless of arguments" — a tighter,
 	// argument-agnostic sibling of allFailedRounds. See
@@ -2665,6 +2837,7 @@ func (a *Agent) handleMessage(ctx context.Context, msg bus.InboundMessage) strin
 	var replyParts []string
 	outputLimitRetries := 0
 	emptyRetries := 0
+	unfinishedHandoffRetries := 0
 
 	stop := turnStop{reason: stopReasonCap, limit: a.toolIterationLimit(), zh: prefersChinese(msg.Text)}
 	loopWarned := false
@@ -2714,7 +2887,7 @@ func (a *Agent) handleMessage(ctx context.Context, msg bus.InboundMessage) strin
 		// specific signal) so the two nudges don't both fire the same
 		// round.
 		callTools := toolDefs
-		if streakState.streak >= sameToolFailStreakLimit {
+		if streakState.streak >= failStreakLimitForTool(streakState.lastFailedTool) {
 			slog.Warn("same tool failed repeatedly — forcing convergence",
 				"agent", a.name, "tool", streakState.lastFailedTool, "streak", streakState.streak)
 			callTools = nil
@@ -2810,6 +2983,28 @@ func (a *Agent) handleMessage(ctx context.Context, msg bus.InboundMessage) strin
 				return emptyMsg
 			}
 			asst := provider.Message{Role: "assistant", Content: resp.Content, Thinking: resp.Thinking, Metadata: knowledgeMeta, Timestamp: time.Now().UnixMilli(), RawAssistant: resp.RawAssistant}
+
+			// Premature handoff guard: if tools are still enabled and the model
+			// ended with a "working on it / give me a few minutes" progress line
+			// without calling any tool, keep the turn alive and nudge it to run
+			// the next step now instead of abandoning the task.
+			if callTools != nil && i+1 < a.toolIterationLimit() && unfinishedHandoffRetries < maxUnfinishedHandoffRetries && looksLikeUnfinishedHandoff(resp.Content) {
+				unfinishedHandoffRetries++
+				slog.Info("unfinished handoff reply without tool call — nudging model to continue",
+					"agent", a.name, "retry", unfinishedHandoffRetries, "tail", firstNonEmptyLine(lastParagraph(resp.Content)))
+				sess.Append(asst)
+				messages = append(messages, asst)
+				emitEvent(ctx, ChatEvent{Type: "content", Data: map[string]any{"content": resp.Content, "metadata": knowledgeMeta}})
+				interim := scrubLeakedToolCallContent(resp.Content)
+				if !a.registry.CallerIsAdmin() {
+					interim = redact.Text(interim)
+				}
+				if !sendInterim(ctx, interim) {
+					replyParts = append(replyParts, resp.Content)
+				}
+				messages = append(messages, unfinishedHandoffNudge())
+				continue
+			}
 
 			sess.Append(asst)
 			emitEvent(ctx, ChatEvent{Type: "content", Data: map[string]any{"content": resp.Content, "metadata": knowledgeMeta}})
@@ -3536,7 +3731,7 @@ func (a *Agent) HandleMessageStream(ctx context.Context, msg bus.InboundMessage)
 		// repeated-failure gate (P0.1). sameToolFailStreakLimit is
 		// checked first (tighter threshold, more specific signal).
 		callTools := toolDefs
-		if streakState.streak >= sameToolFailStreakLimit {
+		if streakState.streak >= failStreakLimitForTool(streakState.lastFailedTool) {
 			slog.Warn("same tool failed repeatedly — forcing convergence",
 				"agent", a.name, "tool", streakState.lastFailedTool, "streak", streakState.streak)
 			callTools = nil
@@ -3904,7 +4099,7 @@ const (
 // tools are dropped and the model must answer with what it has.
 // Successful calls never count against any budget except the backstop
 // ceiling.
-const maxFailedToolCallsPerTurn = 10
+const maxFailedToolCallsPerTurn = 25
 
 // turnStop records why a turn's tool loop was cut off, so the forced
 // final delivery tells the user (and the model) what actually happened

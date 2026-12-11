@@ -67,7 +67,7 @@ func NewQueue(maxConcurrent int, taskTimeout time.Duration, handler TaskHandler)
 		maxConcurrent = 10
 	}
 	if taskTimeout <= 0 {
-		taskTimeout = 5 * time.Minute
+		taskTimeout = 15 * time.Minute
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())

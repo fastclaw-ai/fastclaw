@@ -452,7 +452,7 @@ func New(env *config.EnvConfig) (*Gateway, error) {
 	}
 	taskTimeoutSec := taskCfg.TaskTimeoutSec
 	if taskTimeoutSec <= 0 {
-		taskTimeoutSec = 300
+		taskTimeoutSec = 900
 	}
 	taskTimeout := time.Duration(taskTimeoutSec) * time.Second
 
