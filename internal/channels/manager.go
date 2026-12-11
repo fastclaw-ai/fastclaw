@@ -19,14 +19,16 @@ type Manager struct {
 	// Web fanout, plugin channels) are not present in the map and run
 	// their Start unconditionally on every replica.
 	singleton map[string]struct{}
-	// tgTokens tracks Telegram bot tokens already claimed by this
-	// process so we never start two pollers on the same token (they'd
-	// fight over the long-poll lock and spam 409 Conflict forever).
-	// Sticky for the process lifetime — Unregister doesn't release,
-	// because the underlying GetUpdatesChan goroutine can't be cancelled
-	// mid-poll (see Unregister).
+	// tgTokens tracks Telegram bot tokens currently claimed by active
+	// adapters in this process so we never start two pollers on the
+	// same token (they'd fight over the long-poll lock and spam 409
+	// Conflict forever). Released by Unregister (and ReleaseTelegramToken).
 	tgTokens map[string]struct{}
-	bus      *bus.MessageBus
+	// cancels holds the per-channel context CancelFunc for every running
+	// adapter so Unregister (or re-registration) can immediately stop its
+	// Start/lease goroutine without tearing down the whole manager.
+	cancels map[string]context.CancelFunc
+	bus     *bus.MessageBus
 	// leaser + holderID drive the cross-process singleton gate. nil
 	// leaser (or NopLeaser) reduces RegisterSingleton to plain Register.
 	// holderID is the per-process identifier persisted into
@@ -57,6 +59,7 @@ func NewManagerWithLeaser(mb *bus.MessageBus, leaser Leaser, holderID string) *M
 		channels:  make(map[string]Channel),
 		singleton: make(map[string]struct{}),
 		tgTokens:  make(map[string]struct{}),
+		cancels:   make(map[string]context.CancelFunc),
 		bus:       mb,
 		leaser:    leaser,
 		holderID:  holderID,
@@ -78,6 +81,17 @@ func (m *Manager) ClaimTelegramToken(token string) bool {
 	}
 	m.tgTokens[token] = struct{}{}
 	return true
+}
+
+// ReleaseTelegramToken frees a previously claimed Telegram bot token
+// (e.g. when NewTelegram fails after claiming, or an adapter stops).
+func (m *Manager) ReleaseTelegramToken(token string) {
+	if token == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.tgTokens, token)
 }
 
 // Register adds a channel to the manager keyed by channel:accountID.
@@ -125,41 +139,75 @@ func (m *Manager) RegisterSingletonAndStart(ch Channel) {
 func (m *Manager) registerAndStart(ch Channel, singleton bool) {
 	m.mu.Lock()
 	key := channelKey(ch.Name(), ch.AccountID())
+	prevCh := m.channels[key]
+	prevCancel := m.cancels[key]
+	delete(m.cancels, key)
+	if prevTg, ok := prevCh.(*Telegram); ok && prevTg != nil {
+		newTok := ""
+		if newTg, ok := ch.(*Telegram); ok && newTg != nil {
+			newTok = newTg.BotToken()
+		}
+		if prevTok := prevTg.BotToken(); prevTok != "" && prevTok != newTok {
+			delete(m.tgTokens, prevTok)
+		}
+	}
 	m.channels[key] = ch
 	if singleton {
 		m.singleton[key] = struct{}{}
+	} else {
+		delete(m.singleton, key)
 	}
 	ctx := m.rootCtx
 	leaser := m.leaser
 	holderID := m.holderID
+	var chCtx context.Context
+	if ctx != nil {
+		var cancel context.CancelFunc
+		chCtx, cancel = context.WithCancel(ctx)
+		m.cancels[key] = cancel
+	}
 	m.mu.Unlock()
-	if ctx == nil {
+
+	if prevCancel != nil {
+		prevCancel()
+	}
+	if chCtx == nil {
 		return
 	}
 	go func() {
 		slog.Info("hot-starting channel", "key", key, "singleton", singleton)
 		if singleton {
-			runWithLease(ctx, ch, leaser, holderID)
+			runWithLease(chCtx, ch, leaser, holderID)
 			return
 		}
-		if err := ch.Start(ctx); err != nil {
+		if err := ch.Start(chCtx); err != nil {
 			slog.Error("channel stopped with error", "key", key, "error", err)
 		}
 	}()
 }
 
-// Unregister removes a channel from the routing table. The channel's
-// own Start goroutine doesn't get cancelled here — it'll exit when the
-// root ctx ends. For now this just stops outbound routing; the bot
-// adapter's polling loop is left alone (Telegram's GetUpdatesChan
-// can't be cancelled mid-poll without tearing the whole manager down).
-// Good enough for delete-from-UI: the next process restart starts
-// clean and the binding is gone from DB so inbound messages no longer
-// route to the agent.
+// Unregister removes a channel from the routing table, cancels its
+// running Start/lease goroutine immediately, and releases any claimed
+// Telegram bot token so the bot stops polling upstream right away.
 func (m *Manager) Unregister(channelType, accountID string) {
+	key := channelKey(channelType, accountID)
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.channels, channelKey(channelType, accountID))
+	ch := m.channels[key]
+	delete(m.channels, key)
+	delete(m.singleton, key)
+	cancel := m.cancels[key]
+	delete(m.cancels, key)
+	if tg, ok := ch.(*Telegram); ok && tg != nil {
+		if tok := tg.BotToken(); tok != "" {
+			delete(m.tgTokens, tok)
+		}
+	}
+	m.mu.Unlock()
+
+	if cancel != nil {
+		slog.Info("stopping unregistered channel", "key", key)
+		cancel()
+	}
 }
 
 // Start launches all channels and the outbound message router.
@@ -168,9 +216,13 @@ func (m *Manager) Start(ctx context.Context) {
 	m.rootCtx = ctx
 	chans := make(map[string]Channel, len(m.channels))
 	singletons := make(map[string]bool, len(m.channels))
+	chCtxs := make(map[string]context.Context, len(m.channels))
 	for k, v := range m.channels {
 		chans[k] = v
 		_, singletons[k] = m.singleton[k]
+		chCtx, cancel := context.WithCancel(ctx)
+		m.cancels[k] = cancel
+		chCtxs[k] = chCtx
 	}
 	leaser := m.leaser
 	holderID := m.holderID
@@ -188,18 +240,19 @@ func (m *Manager) Start(ctx context.Context) {
 	// Start each channel
 	for key, ch := range chans {
 		singleton := singletons[key]
+		chCtx := chCtxs[key]
 		wg.Add(1)
-		go func(k string, c Channel, s bool) {
+		go func(k string, c Channel, s bool, cctx context.Context) {
 			defer wg.Done()
 			slog.Info("starting channel", "key", k, "singleton", s)
 			if s {
-				runWithLease(ctx, c, leaser, holderID)
+				runWithLease(cctx, c, leaser, holderID)
 				return
 			}
-			if err := c.Start(ctx); err != nil {
+			if err := c.Start(cctx); err != nil {
 				slog.Error("channel stopped with error", "key", k, "error", err)
 			}
-		}(key, ch, singleton)
+		}(key, ch, singleton, chCtx)
 	}
 
 	wg.Wait()

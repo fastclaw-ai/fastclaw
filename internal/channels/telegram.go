@@ -2,9 +2,13 @@ package channels
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"mime"
+	"net/http"
+	"net/url"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -27,6 +31,8 @@ type Telegram struct {
 	bus         *bus.MessageBus
 	accountID   string
 	botUsername string
+	apiEndpoint string
+	pollClient  *http.Client
 }
 
 // NewTelegram creates a new Telegram channel instance for the given account.
@@ -43,6 +49,7 @@ func NewTelegram(botToken string, accountID string, mb *bus.MessageBus) (*Telegr
 		bus:         mb,
 		accountID:   accountID,
 		botUsername: bot.Self.UserName,
+		pollClient:  &http.Client{Timeout: 75 * time.Second},
 	}, nil
 }
 
@@ -59,30 +66,105 @@ func (t *Telegram) BotUsername() string {
 	return t.botUsername
 }
 
-// Start begins long polling for Telegram updates.
+// BotToken returns the underlying Telegram Bot API token, or "" if unset.
+func (t *Telegram) BotToken() string {
+	if t.bot == nil {
+		return ""
+	}
+	return t.bot.Token
+}
+
+// Start begins context-aware long polling for Telegram updates.
+// Cancelling ctx aborts any in-flight getUpdates HTTP request immediately so
+// disconnecting a bot releases Telegram's long-poll lock right away (no
+// lingering goroutine stealing updates or causing 409 Conflict).
 func (t *Telegram) Start(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return nil
+	}
+
 	// Register bot commands so users see them in the / menu
 	t.registerCommands()
 
 	// Reclaim the bot before polling so a stray webhook or a previous
-	// holder's in-flight getUpdates doesn't lock us into the 3s retry
-	// spam loop inside tgbotapi.
+	// holder's in-flight getUpdates doesn't conflict on startup.
 	t.claimBot()
 
-	u := tgbotapi.NewUpdate(0)
-	u.Timeout = 60
-
-	updates := t.bot.GetUpdatesChan(u)
-
+	offset := 0
+	const pollTimeoutSec = 60
 	for {
-		select {
-		case <-ctx.Done():
-			t.bot.StopReceivingUpdates()
+		if ctx.Err() != nil {
 			return nil
-		case update := <-updates:
+		}
+		updates, err := t.getUpdatesCtx(ctx, offset, pollTimeoutSec)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			slog.Warn("telegram getUpdates failed, retrying",
+				"account", t.accountID, "error", err)
+			if !sleepOrDone(ctx, 3*time.Second) {
+				return nil
+			}
+			continue
+		}
+		for _, update := range updates {
+			if update.UpdateID >= offset {
+				offset = update.UpdateID + 1
+			}
+			if ctx.Err() != nil {
+				return nil
+			}
 			t.handleUpdate(update)
 		}
 	}
+}
+
+func (t *Telegram) getUpdatesCtx(ctx context.Context, offset, timeoutSec int) ([]tgbotapi.Update, error) {
+	endpoint := t.apiEndpoint
+	if endpoint == "" {
+		endpoint = tgbotapi.APIEndpoint
+	}
+	reqURL := fmt.Sprintf(endpoint, t.bot.Token, "getUpdates")
+	form := url.Values{}
+	if offset > 0 {
+		form.Set("offset", strconv.Itoa(offset))
+	}
+	form.Set("timeout", strconv.Itoa(timeoutSec))
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	client := t.pollClient
+	if client == nil {
+		client = &http.Client{Timeout: time.Duration(timeoutSec+15) * time.Second}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return nil, err
+	}
+	var payload struct {
+		OK          bool              `json:"ok"`
+		Result      []tgbotapi.Update `json:"result"`
+		ErrorCode   int               `json:"error_code"`
+		Description string            `json:"description"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, fmt.Errorf("telegram getUpdates HTTP %d: %w", resp.StatusCode, err)
+	}
+	if !payload.OK {
+		return nil, fmt.Errorf("telegram getUpdates (%d): %s", payload.ErrorCode, payload.Description)
+	}
+	return payload.Result, nil
 }
 
 func (t *Telegram) handleUpdate(update tgbotapi.Update) {
