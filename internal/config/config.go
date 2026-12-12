@@ -743,7 +743,7 @@ func expandPath(path string) string {
 // ApplyDefaults fills in zero-valued knobs on Agents.Defaults.
 func ApplyDefaults(cfg *Config) {
 	if cfg.Agents.Defaults.MaxTokens == 0 {
-		cfg.Agents.Defaults.MaxTokens = 8192
+		cfg.Agents.Defaults.MaxTokens = 16384
 	}
 	if cfg.Agents.Defaults.Temperature == 0 {
 		cfg.Agents.Defaults.Temperature = 0.7

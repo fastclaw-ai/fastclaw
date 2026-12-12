@@ -111,7 +111,7 @@ func toAPIMessages(msgs []Message, model string) []json.RawMessage {
 // toAPIMessagesEcho is toAPIMessages with the reasoning_content echo
 // decided by the caller.
 func toAPIMessagesEcho(msgs []Message, echoReasoning bool) []json.RawMessage {
-	msgs = withoutRolelessMessages(msgs)
+	msgs = TransformMessages(msgs)
 	orphanAssistant, orphanTool := findOrphanToolCalls(msgs)
 	out := make([]json.RawMessage, 0, len(msgs))
 	for i, m := range msgs {

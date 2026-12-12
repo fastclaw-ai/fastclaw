@@ -37,19 +37,105 @@ type anthropicMessage struct {
 	Content json.RawMessage `json:"content"`
 }
 
+type anthropicCacheControl struct {
+	Type string `json:"type"`
+}
+
+type anthropicSystemBlock struct {
+	Type         string                 `json:"type"`
+	Text         string                 `json:"text"`
+	CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
+}
+
 type anthropicTool struct {
-	Name        string      `json:"name"`
-	Description string      `json:"description"`
-	InputSchema interface{} `json:"input_schema"`
+	Name         string                 `json:"name"`
+	Description  string                 `json:"description"`
+	InputSchema  interface{}            `json:"input_schema"`
+	CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
 }
 
 type anthropicRequest struct {
 	Model     string             `json:"model"`
 	Messages  []anthropicMessage `json:"messages"`
-	System    string             `json:"system,omitempty"`
+	System    interface{}        `json:"system,omitempty"`
 	MaxTokens int                `json:"max_tokens"`
 	Stream    bool               `json:"stream"`
 	Tools     []anthropicTool    `json:"tools,omitempty"`
+}
+
+// supportsAnthropicPromptCaching reports whether the target Anthropic endpoint
+// supports structured system blocks and ephemeral cache_control breakpoints.
+// Official Anthropic API and Claude models support prompt caching; third-party
+// Anthropic-compat relays for non-Claude models (e.g. DeepSeek /anthropic) may
+// reject array system payloads or unknown cache_control fields.
+func supportsAnthropicPromptCaching(apiBase, model string) bool {
+	if isDeepSeekAnthropic(apiBase, model) {
+		return false
+	}
+	lowerBase := strings.ToLower(apiBase)
+	lowerModel := strings.ToLower(StripProviderPrefix(model))
+	if strings.Contains(lowerBase, "api.anthropic.com") {
+		return true
+	}
+	return strings.HasPrefix(lowerModel, "claude")
+}
+
+// splitAnthropicSystem separates the first (static) system message from any
+// trailing per-turn dynamic system notes so the static prompt gets its own
+// ephemeral cache breakpoint while dynamic notes stay uncached after it.
+func splitAnthropicSystem(msgs []Message) (staticPart, dynamicPart string) {
+	var parts []string
+	for _, m := range msgs {
+		if m.Role != "system" {
+			continue
+		}
+		if strings.TrimSpace(m.Content) == "" {
+			continue
+		}
+		parts = append(parts, m.Content)
+	}
+	if len(parts) == 0 {
+		return "", ""
+	}
+	staticPart = parts[0]
+	if len(parts) > 1 {
+		dynamicPart = strings.Join(parts[1:], "\n\n")
+	}
+	return staticPart, dynamicPart
+}
+
+// applyAnthropicMessageCacheBreakpoint attaches cache_control: ephemeral to the
+// last content block of the last user message (including tool_result batches).
+// In multi-step agent loops this caches the entire conversation prefix across
+// consecutive tool iterations.
+func applyAnthropicMessageCacheBreakpoint(msgs []anthropicMessage) {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role != "user" {
+			continue
+		}
+		// Array of content blocks (e.g. tool_result or multimodal blocks).
+		var blocks []map[string]interface{}
+		if err := json.Unmarshal(msgs[i].Content, &blocks); err == nil && len(blocks) > 0 {
+			blocks[len(blocks)-1]["cache_control"] = map[string]string{"type": "ephemeral"}
+			if encoded, err := json.Marshal(blocks); err == nil {
+				msgs[i].Content = encoded
+			}
+			return
+		}
+		// Plain string content -> upgrade to a single text block with cache_control.
+		var text string
+		if err := json.Unmarshal(msgs[i].Content, &text); err == nil && text != "" {
+			upgraded := []map[string]interface{}{{
+				"type":          "text",
+				"text":          text,
+				"cache_control": map[string]string{"type": "ephemeral"},
+			}}
+			if encoded, err := json.Marshal(upgraded); err == nil {
+				msgs[i].Content = encoded
+			}
+			return
+		}
+	}
 }
 
 // toAnthropicMessages converts provider Messages to Anthropic wire format.
@@ -350,7 +436,8 @@ func thinkingBlockFor(m Message) map[string]interface{} {
 }
 
 func (p *AnthropicProvider) buildRequest(ctx context.Context, messages []Message, tools []Tool, model string, maxTokens int, temperature float64, stream bool) (*http.Request, error) {
-	system, anthropicMsgs := toAnthropicMessages(messages)
+	normalized := TransformMessages(messages)
+	system, anthropicMsgs := toAnthropicMessages(normalized)
 	if isDeepSeekAnthropic(p.apiBase, model) {
 		anthropicMsgs = withEmptyThinking(anthropicMsgs)
 	}
@@ -365,10 +452,37 @@ func (p *AnthropicProvider) buildRequest(ctx context.Context, messages []Message
 	// rarely meaningfully tuned per-agent, so drop it on the wire across
 	// the board rather than gating per-model.
 	_ = temperature
+	useCache := supportsAnthropicPromptCaching(p.apiBase, model)
+
+	var systemPayload interface{}
+	if useCache {
+		staticSys, dynamicSys := splitAnthropicSystem(normalized)
+		if staticSys != "" {
+			blocks := []anthropicSystemBlock{{
+				Type:         "text",
+				Text:         staticSys,
+				CacheControl: &anthropicCacheControl{Type: "ephemeral"},
+			}}
+			if dynamicSys != "" {
+				blocks = append(blocks, anthropicSystemBlock{
+					Type: "text",
+					Text: dynamicSys,
+				})
+			}
+			systemPayload = blocks
+		}
+	} else if system != "" {
+		systemPayload = system
+	}
+
+	if useCache {
+		applyAnthropicMessageCacheBreakpoint(anthropicMsgs)
+	}
+
 	req := anthropicRequest{
 		Model:     StripProviderPrefix(model),
 		Messages:  anthropicMsgs,
-		System:    system,
+		System:    systemPayload,
 		MaxTokens: maxTokens,
 		Stream:    stream,
 	}
@@ -380,6 +494,9 @@ func (p *AnthropicProvider) buildRequest(ctx context.Context, messages []Message
 				Description: t.Function.Description,
 				InputSchema: t.Function.Parameters,
 			})
+		}
+		if useCache {
+			req.Tools[len(req.Tools)-1].CacheControl = &anthropicCacheControl{Type: "ephemeral"}
 		}
 	}
 

@@ -40,6 +40,35 @@ func outputLimitMessage(maxTokens int) provider.Message {
 	}
 }
 
+// isPrematureStreamEOF reports whether err came from an upstream SSE stream
+// terminating without a finish_reason / message_stop / [DONE] marker (e.g. an
+// OpenAI-compat gateway dropping a response that hit max_tokens or an upstream
+// proxy timeout while buffering thinking + a huge tool call).
+func isPrematureStreamEOF(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "ended before completion") ||
+		strings.Contains(msg, "ended before message_stop") ||
+		strings.Contains(msg, "unexpected EOF")
+}
+
+// prematureStreamEOFMessage nudges the model to emit smaller, modular tool calls
+// after an upstream gateway cut off a long streaming generation mid-flight.
+func prematureStreamEOFMessage(maxTokens int) provider.Message {
+	limitNote := ""
+	if maxTokens > 0 {
+		limitNote = fmt.Sprintf(" (current output budget: %d tokens)", maxTokens)
+	}
+	return provider.Message{
+		Role: "system",
+		Content: "Your previous response was cut off mid-stream by the upstream gateway before completing" + limitNote + ", so nothing in it ran. " +
+			"This typically happens when a single generation (thinking + a huge script/file in one tool call) takes too long or hits the output limit. " +
+			"Work in smaller incremental steps: keep your thinking brief, write a concise focused file first (under ~150 lines), and build or run the next pieces in subsequent tool calls.",
+	}
+}
+
 // recordTurnFailure saves why a turn ended without an answer as the turn's
 // assistant message, so the conversation shows it after the live events
 // are gone — API and IM turns have no other record of it.

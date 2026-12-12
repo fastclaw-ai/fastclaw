@@ -312,7 +312,10 @@ func (a *Agent) slashCompact(msg bus.InboundMessage) slashResult {
 		return slashResult{handled: true, reply: "No messages to compact."}
 	}
 
-	result, err := CompactMessages(sessionMsgs, a.homePath, a.provider, a.model)
+	result, err := CompactMessagesWithContext(context.Background(), sessionMsgs, a.homePath, a.provider, a.model, CompactOptions{
+		ThresholdTokens: a.compactionThreshold(),
+		Force:           true,
+	})
 	if result != nil && result.Usage != nil {
 		a.meterTokens(context.Background(), sess.Key(), a.model, *result.Usage, 0)
 	}

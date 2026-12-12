@@ -16,7 +16,105 @@ import (
 )
 
 type readFileArgs struct {
-	Path string `json:"path"`
+	Path   string `json:"path"`
+	Offset int    `json:"offset,omitempty"` // 1-indexed starting line number
+	Limit  int    `json:"limit,omitempty"`  // max lines to return
+}
+
+const (
+	defaultReadFileMaxLines = 2000
+	defaultReadFileMaxBytes = 50 << 10
+)
+
+// sliceReadFileContent applies Pi-style head pagination (offset/limit) and
+// line/byte caps to a text file so large files never flood the context window.
+// Small files read without explicit offset/limit pass through verbatim for full
+// compatibility with existing callers and tests.
+func sliceReadFileContent(content string, offset, limit int) (string, error) {
+	if offset < 0 {
+		offset = 0
+	}
+	if limit < 0 {
+		limit = 0
+	}
+	lines := strings.Split(content, "\n")
+	totalLines := len(lines)
+
+	// Fast path: full small file with no explicit range requested.
+	if offset == 0 && limit == 0 && totalLines <= defaultReadFileMaxLines && len(content) <= defaultReadFileMaxBytes {
+		return content, nil
+	}
+
+	startLine := 1
+	if offset > 0 {
+		startLine = offset
+	}
+	if startLine > totalLines {
+		return "", fmt.Errorf("offset %d is beyond end of file (%d lines total)", startLine, totalLines)
+	}
+
+	maxLines := defaultReadFileMaxLines
+	if limit > 0 && limit < maxLines {
+		maxLines = limit
+	}
+
+	startIdx := startLine - 1
+	endIdx := startIdx + maxLines
+	if endIdx > totalLines {
+		endIdx = totalLines
+	}
+
+	var b strings.Builder
+	actualEnd := startIdx
+	byteTruncated := false
+	for i := startIdx; i < endIdx; i++ {
+		line := lines[i]
+		addLen := len(line)
+		if i > startIdx {
+			addLen++ // '\n'
+		}
+		if b.Len() > 0 && b.Len()+addLen > defaultReadFileMaxBytes {
+			byteTruncated = true
+			break
+		}
+		if i > startIdx {
+			b.WriteByte('\n')
+		}
+		b.WriteString(line)
+		actualEnd = i + 1
+	}
+
+	// Single oversized line > defaultReadFileMaxBytes: emit a safe UTF-8 head slice.
+	if actualEnd == startIdx && startIdx < endIdx {
+		line := lines[startIdx]
+		cut := defaultReadFileMaxBytes
+		if cut > len(line) {
+			cut = len(line)
+		}
+		for cut > 0 && (line[cut]&0xC0) == 0x80 {
+			cut--
+		}
+		b.WriteString(line[:cut])
+		actualEnd = startIdx + 1
+		byteTruncated = true
+	}
+
+	out := b.String()
+	hasMore := actualEnd < totalLines || byteTruncated
+	if hasMore {
+		nextOffset := actualEnd + 1
+		if nextOffset <= totalLines {
+			out += fmt.Sprintf("\n\n[Showing lines %d-%d of %d (%d bytes total). Use read_file with offset=%d to continue.]",
+				startLine, actualEnd, totalLines, len(content), nextOffset)
+		} else {
+			out += fmt.Sprintf("\n\n[Showing lines %d-%d of %d (line truncated at %d bytes).]",
+				startLine, actualEnd, totalLines, defaultReadFileMaxBytes)
+		}
+	} else if offset > 0 || limit > 0 {
+		out += fmt.Sprintf("\n\n[Showing lines %d-%d of %d (end of file).]",
+			startLine, actualEnd, totalLines)
+	}
+	return out, nil
 }
 
 type writeFileArgs struct {
@@ -483,12 +581,20 @@ func (r *Registry) rootForPath(path string) string {
 }
 
 func registerFile(r *Registry) {
-	r.Register("read_file", "Read the contents of a file", map[string]interface{}{
+	r.Register("read_file", "Read the contents of a text file. Output is capped at 2000 lines / 50KB; use offset (1-indexed line) and limit to read slices of large files.", map[string]interface{}{
 		"type": "object",
 		"properties": map[string]interface{}{
 			"path": map[string]interface{}{
 				"type":        "string",
 				"description": "File path (relative to your working directory or absolute)",
+			},
+			"offset": map[string]interface{}{
+				"type":        "integer",
+				"description": "Optional 1-indexed line number to start reading from",
+			},
+			"limit": map[string]interface{}{
+				"type":        "integer",
+				"description": "Optional maximum number of lines to return (default 2000)",
 			},
 		},
 		"required": []string{"path"},
@@ -731,7 +837,7 @@ func makeReadFile(r *Registry) ToolFunc {
 			if looksBinary(data) {
 				return binaryRefusal(args.Path, len(data)), nil
 			}
-			return string(data), nil
+			return sliceReadFileContent(string(data), args.Offset, args.Limit)
 		}
 
 		// Identity file reads always go through the durable store first
@@ -744,7 +850,7 @@ func makeReadFile(r *Registry) ToolFunc {
 		if r.systemFileStore != nil && r.agentID != "" && basenameIsSystemFile(args.Path) {
 			name := filepath.Base(filepath.Clean(args.Path))
 			if data, err := r.readSystemFileForUser(ctx, r.systemFileUserID(name), name); err == nil {
-				return string(data), nil
+				return sliceReadFileContent(string(data), args.Offset, args.Limit)
 			}
 			// Store miss: try the agent's systemRoot on disk directly,
 			// bypassing resolvePathSandboxed. systemRoot is the agent
@@ -761,7 +867,7 @@ func makeReadFile(r *Registry) ToolFunc {
 			// they have none yet (the disk copy is someone else's).
 			if r.systemRoot != "" && !isPerUserSystemFile(name) {
 				if data, err := os.ReadFile(filepath.Join(r.systemRoot, name)); err == nil {
-					return string(data), nil
+					return sliceReadFileContent(string(data), args.Offset, args.Limit)
 				}
 			}
 			return "", nil
@@ -789,7 +895,7 @@ func makeReadFile(r *Registry) ToolFunc {
 		if looksBinary(data) {
 			return binaryRefusal(args.Path, len(data)), nil
 		}
-		return string(data), nil
+		return sliceReadFileContent(string(data), args.Offset, args.Limit)
 	}
 }
 
@@ -1138,12 +1244,20 @@ func (r *Registry) mirrorCodingWriteToSandbox(ctx context.Context, path, content
 }
 
 func registerSandboxedFile(r *Registry, ex sandbox.Executor) {
-	r.Register("read_file", "Read the contents of a file", map[string]interface{}{
+	r.Register("read_file", "Read the contents of a text file. Output is capped at 2000 lines / 50KB; use offset (1-indexed line) and limit to read slices of large files.", map[string]interface{}{
 		"type": "object",
 		"properties": map[string]interface{}{
 			"path": map[string]interface{}{
 				"type":        "string",
 				"description": "File path (identity file, workspace-relative, or absolute inside the sandbox)",
+			},
+			"offset": map[string]interface{}{
+				"type":        "integer",
+				"description": "Optional 1-indexed line number to start reading from",
+			},
+			"limit": map[string]interface{}{
+				"type":        "integer",
+				"description": "Optional maximum number of lines to return (default 2000)",
 			},
 		},
 		"required": []string{"path"},
@@ -1173,9 +1287,22 @@ func registerSandboxedFile(r *Registry, ex sandbox.Executor) {
 		if r.systemFileStore != nil && r.agentID != "" && basenameIsSystemFile(args.Path) {
 			name := filepath.Base(filepath.Clean(args.Path))
 			if data, err := r.readSystemFileForUser(ctx, r.systemFileUserID(name), name); err == nil {
-				return string(data), nil
+				return sliceReadFileContent(string(data), args.Offset, args.Limit)
 			}
 			return "", nil // miss → treat as unset (fresh agent)
+		}
+		sliceSandbox := func(out string, err error) (string, error) {
+			if err != nil {
+				return MetaSandboxPrefix + out, err
+			}
+			if looksBinary([]byte(out)) {
+				return binaryRefusal(args.Path, len(out)), nil
+			}
+			sliced, sliceErr := sliceReadFileContent(out, args.Offset, args.Limit)
+			if sliceErr != nil {
+				return "", sliceErr
+			}
+			return MetaSandboxPrefix + sliced, nil
 		}
 		switch r.routeFor(args.Path, OpRead) {
 		case RouteWorkspaceStore:
@@ -1187,35 +1314,27 @@ func registerSandboxedFile(r *Registry, ex sandbox.Executor) {
 					if looksBinary(data) {
 						return binaryRefusal(args.Path, len(data)), nil
 					}
-					return string(data), nil
+					return sliceReadFileContent(string(data), args.Offset, args.Limit)
 				}
 			}
 			// Fall through to sandbox on store miss so a freshly-written
 			// file the agent put inside the sandbox (mid-turn, not yet
 			// mirrored to store) is still readable.
-			out, err := ex.ReadFile(ctx, args.Path)
-			if err == nil && looksBinary([]byte(out)) {
-				return binaryRefusal(args.Path, len(out)), nil
-			}
-			return MetaSandboxPrefix + out, err
+			return sliceSandbox(ex.ReadFile(ctx, args.Path))
 		case RouteSkillStore:
 			data, err := readSkillFromHost(r.skillRoot(), args.Path)
 			if err == nil {
 				if looksBinary(data) {
 					return binaryRefusal(args.Path, len(data)), nil
 				}
-				return string(data), nil
+				return sliceReadFileContent(string(data), args.Offset, args.Limit)
 			}
 			if errors.Is(err, errOutsideSandbox) {
 				return "", err
 			}
 			// Fall through to sandbox on miss so pre-mounted skills under
 			// /skills/<name>/ inside the container are still reachable.
-			out, err := ex.ReadFile(ctx, args.Path)
-			if err == nil && looksBinary([]byte(out)) {
-				return binaryRefusal(args.Path, len(out)), nil
-			}
-			return MetaSandboxPrefix + out, err
+			return sliceSandbox(ex.ReadFile(ctx, args.Path))
 		case RouteHostFS:
 			full, ok := hostHomePath(args.Path)
 			if !ok {
@@ -1228,15 +1347,11 @@ func registerSandboxedFile(r *Registry, ex sandbox.Executor) {
 			if looksBinary(data) {
 				return binaryRefusal(args.Path, len(data)), nil
 			}
-			return string(data), nil
+			return sliceReadFileContent(string(data), args.Offset, args.Limit)
 		case RouteRefuseSuggestSandbox:
 			return "", fmt.Errorf("%s", errSandboxRequiredMessage)
 		default: // RouteSandbox (and RouteSystemStore handled above out-of-band)
-			out, err := ex.ReadFile(ctx, args.Path)
-			if err == nil && looksBinary([]byte(out)) {
-				return binaryRefusal(args.Path, len(out)), nil
-			}
-			return MetaSandboxPrefix + out, err
+			return sliceSandbox(ex.ReadFile(ctx, args.Path))
 		}
 	})
 
