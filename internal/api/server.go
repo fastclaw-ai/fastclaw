@@ -58,9 +58,6 @@ type Server struct {
 	aglHub     *agl.Hub
 	acpMu      sync.Mutex
 	acpRuns    map[string]*acpRunState
-	agcOnce    sync.Once
-	agcEngine  *agc.Engine
-	agcErr     error
 	groupMemMu sync.Mutex
 	groupMem   map[string]agc.RoomState
 }

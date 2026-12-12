@@ -21,11 +21,11 @@ import (
 )
 
 const (
-	agcRoomStateKind          = "agc_room_state"
-	groupChatMaxSteps         = 24
-	groupChatMaxMembers       = 16
-	groupChatMaxRetainedMsgs  = 60
-	groupChatDefaultMaxHops   = 6
+	agcRoomStateKind         = "agc_room_state"
+	groupChatMaxSteps        = agc.DefaultMaxSteps
+	groupChatMaxMembers      = 16
+	groupChatMaxRetainedMsgs = agc.DefaultMaxRetainedMessages
+	groupChatDefaultMaxHops  = agc.DefaultMaxHops
 )
 
 type groupChatMemberInput struct {
@@ -83,10 +83,7 @@ type groupSSEEvent struct {
 }
 
 func (s *Server) getAGCEngine() (*agc.Engine, error) {
-	s.agcOnce.Do(func() {
-		s.agcEngine, s.agcErr = agc.New(context.Background())
-	})
-	return s.agcEngine, s.agcErr
+	return agc.Default()
 }
 
 func groupStateOwnerKey(ident auth.Identity) string {

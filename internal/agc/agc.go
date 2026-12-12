@@ -12,6 +12,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
+	"strings"
 	"sync"
 
 	"github.com/tetratelabs/wazero"
@@ -20,6 +22,78 @@ import (
 
 //go:embed agc.wasm
 var embeddedWasm []byte
+
+const (
+	DefaultMaxSteps            = 24
+	DefaultMaxRetainedMessages = 60
+	DefaultMaxHops             = 6
+)
+
+var (
+	defaultOnce   sync.Once
+	defaultEngine *Engine
+	defaultErr    error
+
+	planTagRe = regexp.MustCompile("(?is)`*<agc-plan\\b[^>]*?/?>`*")
+)
+
+// Default returns the process-wide lazy singleton AGC engine backed by the
+// embedded `agc.wasm` module. Shared across `/v1/group-chat` and web group chat
+// so the WASM binary is compiled only once per process.
+func Default() (*Engine, error) {
+	defaultOnce.Do(func() {
+		defaultEngine, defaultErr = New(context.Background())
+	})
+	return defaultEngine, defaultErr
+}
+
+// FilterStreamingText removes complete `<agc-plan ... />` directives and holds
+// back incomplete `<agc-plan` or `[PASS]` prefixes while streaming so internal
+// AGC control tokens never flash in end-user UIs or SSE streams.
+func FilterStreamingText(raw string, canPlan bool) string {
+	if raw == "" {
+		return ""
+	}
+	text := raw
+	if canPlan || strings.Contains(strings.ToLower(text), "<agc-plan") {
+		text = planTagRe.ReplaceAllString(text, "")
+		// Hold back any leading backticks or incomplete `<agc-plan` prefix when planning.
+		trimmedLeft := strings.TrimLeft(text, " \t\r\n`")
+		if trimmedLeft == "" {
+			return ""
+		}
+		if strings.HasPrefix(trimmedLeft, "<") {
+			lowerLeft := strings.ToLower(trimmedLeft)
+			if (len(lowerLeft) < len("<agc-plan") && strings.HasPrefix("<agc-plan", lowerLeft)) ||
+				strings.HasPrefix(lowerLeft, "<agc-plan") {
+				return ""
+			}
+		}
+		if idx := strings.LastIndex(text, "<"); idx >= 0 {
+			tail := strings.ToLower(text[idx:])
+			if (len(tail) < len("<agc-plan") && strings.HasPrefix("<agc-plan", tail)) ||
+				strings.HasPrefix(tail, "<agc-plan") {
+				cut := idx
+				for cut > 0 && text[cut-1] == '`' {
+					cut--
+				}
+				text = text[:cut]
+			}
+		}
+		text = strings.TrimLeft(text, " \t\r\n")
+	}
+
+	// Suppress `[PASS]` (and partial prefixes while streaming) when it is the
+	// entire reply so a passing member never flashes `[PASS]` in the chat UI.
+	trimmed := strings.TrimSpace(text)
+	if trimmed != "" {
+		upper := strings.ToUpper(trimmed)
+		if upper == "[PASS]" || (len(upper) < len("[PASS]") && strings.HasPrefix("[PASS]", upper)) {
+			return ""
+		}
+	}
+	return text
+}
 
 // Engine executes AGC coordination operations inside pooled wazero instances.
 type Engine struct {

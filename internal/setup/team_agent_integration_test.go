@@ -2,7 +2,6 @@ package setup
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http/httptest"
 	"strings"
@@ -29,7 +28,8 @@ func (p *rollCallProvider) answer(messages []provider.Message) string {
 			system.WriteString(m.Content)
 		}
 	}
-	if !strings.Contains(system.String(), "currentBot") {
+	sys := system.String()
+	if !strings.Contains(sys, "currentBot") {
 		return "private reply"
 	}
 	for _, m := range messages {
@@ -37,7 +37,10 @@ func (p *rollCallProvider) answer(messages []provider.Message) string {
 			p.t.Error("private history leaked into group")
 		}
 	}
-	if p.id == "b" && !strings.Contains(system.String(), "1 — A") {
+	if p.id == "a" && strings.Contains(sys, "Acting Lead Coordinator") {
+		return `<agc-plan targets="@all" order="sequential" />`
+	}
+	if p.id == "b" && !strings.Contains(sys, "1 — A") {
 		p.t.Error("real Agent did not receive previous member's answer")
 	}
 	p.mu.Lock()
@@ -48,33 +51,18 @@ func (p *rollCallProvider) answer(messages []provider.Message) string {
 	}
 	return "2 — B"
 }
-func (p *rollCallProvider) Chat(_ context.Context, messages []provider.Message, tools []provider.Tool, model string, max int, temp float64) (*provider.Response, error) {
-	if len(messages) == 1 && strings.HasPrefix(messages[0].Content, "You are the hidden coordinator") {
-		if len(tools) != 0 {
-			p.t.Error("controller was given tools")
-		}
-		raw := messages[0].Content[strings.LastIndex(messages[0].Content, "\n")+1:]
-		var data struct {
-			CompletedTurns []json.RawMessage `json:"completedTurns"`
-			Messages       []teamRunMessage  `json:"messages"`
-		}
-		if err := json.Unmarshal([]byte(raw), &data); err != nil {
-			return nil, err
-		}
-		decision := teamDecision{Mode: "none", MemberIDs: []string{}, TriggerIDs: []string{}}
-		if len(data.CompletedTurns) == 0 {
-			decision = teamDecision{Mode: "sequential", MemberIDs: []string{"a", "b"}, TriggerIDs: []string{data.Messages[len(data.Messages)-1].ID}}
-		}
-		return &provider.Response{Content: teamJSON(decision)}, nil
-	}
+
+func (p *rollCallProvider) Chat(_ context.Context, messages []provider.Message, _ []provider.Tool, _ string, _ int, _ float64) (*provider.Response, error) {
 	return &provider.Response{Content: p.answer(messages)}, nil
 }
+
 func (p *rollCallProvider) ChatStream(_ context.Context, messages []provider.Message, _ []provider.Tool, _ string, _ int, _ float64) (*provider.StreamReader, error) {
 	chunks := make(chan provider.StreamChunk, 1)
 	chunks <- provider.StreamChunk{Content: p.answer(messages), Done: true}
 	close(chunks)
 	return provider.NewStreamReader(chunks), nil
 }
+
 func TestTeamRollCallThroughRealAgentExecutionAndSessionHistory(t *testing.T) {
 	s := &Server{}
 	var members []resolvedTeamMember
@@ -93,6 +81,9 @@ func TestTeamRollCallThroughRealAgentExecutionAndSessionHistory(t *testing.T) {
 		t.Fatalf("execution failed: %s", teamJSON(snapshot))
 	}
 	public := teamJSON(snapshot.Messages)
+	if strings.Contains(public, "<agc-plan") {
+		t.Fatalf("silent <agc-plan> tag leaked to messages: %s", public)
+	}
 	for i, m := range members {
 		if !strings.Contains(public, fmt.Sprintf("%d — %s", i+1, m.Name)) {
 			t.Fatalf("missing actual member response: %s", public)

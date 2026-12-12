@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/fastclaw-ai/fastclaw/internal/agc"
 	"github.com/fastclaw-ai/fastclaw/internal/agent"
 	"github.com/fastclaw-ai/fastclaw/internal/channels"
 	"golang.org/x/text/unicode/norm"
@@ -67,11 +68,69 @@ type teamRunSnapshot struct {
 type teamRun struct {
 	finished bool // completion checkpoint is committed before a new turn may start
 	private  []teamPrivateMessage
+	agcState *agc.RoomState
 	mu       sync.Mutex
 	snapshot teamRunSnapshot
 	cancel   context.CancelFunc
 	// Each member may send several bubbles in a single turn.
 	open map[string]int
+}
+
+func cloneAGCRoomState(src *agc.RoomState) *agc.RoomState {
+	if src == nil {
+		return nil
+	}
+	b, err := json.Marshal(src)
+	if err != nil {
+		return nil
+	}
+	var dst agc.RoomState
+	if err := json.Unmarshal(b, &dst); err != nil {
+		return nil
+	}
+	return &dst
+}
+
+func (run *teamRun) setActiveAgent(member string, active bool) {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	if active {
+		for _, id := range run.snapshot.ActiveAgents {
+			if id == member {
+				return
+			}
+		}
+		run.snapshot.ActiveAgents = append(run.snapshot.ActiveAgents, member)
+		return
+	}
+	for i, id := range run.snapshot.ActiveAgents {
+		if id == member {
+			run.snapshot.ActiveAgents = append(run.snapshot.ActiveAgents[:i], run.snapshot.ActiveAgents[i+1:]...)
+			return
+		}
+	}
+}
+
+func (run *teamRun) discardOpen(member string) {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	index, exists := run.open[member]
+	if !exists {
+		return
+	}
+	delete(run.open, member)
+	if index < 0 || index >= len(run.snapshot.Messages) {
+		return
+	}
+	if run.snapshot.Messages[index].AgentID != member || run.snapshot.Messages[index].Role != "agent" {
+		return
+	}
+	run.snapshot.Messages = append(run.snapshot.Messages[:index], run.snapshot.Messages[index+1:]...)
+	for k, idx := range run.open {
+		if idx > index {
+			run.open[k] = idx - 1
+		}
+	}
 }
 
 func (run *teamRun) read() teamRunSnapshot {
@@ -314,6 +373,7 @@ func (s *Server) startTeamRun(r *http.Request, req teamChatRequest) (*teamRun, i
 		run.snapshot.Messages = append(old.Messages, run.snapshot.Messages...)
 		previous.mu.Lock()
 		run.private = append([]teamPrivateMessage{}, previous.private...)
+		run.agcState = cloneAGCRoomState(previous.agcState)
 		previous.mu.Unlock()
 	} else {
 		run.snapshot.Messages = append(s.legacyTeamHistory(members), run.snapshot.Messages...)

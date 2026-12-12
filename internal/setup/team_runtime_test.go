@@ -46,11 +46,16 @@ func (a *teamTestAgent) HandleWebChatStream(ctx context.Context, sid, project, u
 	if a.fail {
 		kind = "error"
 		data = map[string]any{"message": "provider failed"}
+	} else if strings.HasPrefix(a.reply, "<agc-plan") {
+		data = map[string]any{"content": a.reply}
 	}
 	events <- agent.ChatEvent{Type: kind, Data: data}
 	events <- agent.ChatEvent{Type: "done"}
 	if a.fail {
 		return ""
+	}
+	if strings.HasPrefix(a.reply, "<agc-plan") {
+		return a.reply
 	}
 	return a.reply + " " + sid
 }
@@ -129,23 +134,50 @@ func TestTeamParallelMemberFailureAndHandoff(t *testing.T) {
 			run, ctx := testRun("topic")
 			go s.executeTeamRun(httptest.NewRequest("POST", "/", nil).WithContext(ctx), teamChatRequest{TeamID: "team", Message: "@A @B begin"}, members, "user", run)
 			awaitStarted(t, started)
-			awaitStarted(t, started)
 			close(release)
 			result := awaitRun(t, run)
 			if fail {
-				if result.Status != "completed" || len(result.Messages) < 2 {
+				if result.Status != "completed" || !strings.Contains(teamJSON(result.Messages), "B done") {
 					t.Fatalf("healthy member was lost: %#v", result)
 				}
 			} else {
-				if result.Status != "completed" || !result.Limited || result.Rounds != 24 {
+				if result.Status != "completed" || !result.Limited || result.Rounds == 0 || result.Rounds > teamMaxTurns {
 					t.Fatalf("handoff result: %#v", result)
 				}
-				if len(started) != 22 {
-					t.Fatal("handoff loop was not bounded")
+				if len(started) == 0 || len(started) >= teamMaxTurns {
+					t.Fatalf("handoff loop was not bounded by AGC max_hops: remaining=%d", len(started))
 				}
 			}
 		})
 	}
+
+	t.Run("parallel_plan_runs_concurrently", func(t *testing.T) {
+		s := &Server{}
+		planRelease := make(chan struct{})
+		close(planRelease)
+		workerRelease := make(chan struct{})
+		workerStarted := make(chan string, 4)
+		leadStarted := make(chan string, 2)
+		a := &teamTestAgent{id: "a", server: s, started: leadStarted, release: planRelease, reply: `<agc-plan targets="@B,@C" order="parallel" />`}
+		b := &teamTestAgent{id: "b", server: s, started: workerStarted, release: workerRelease, reply: "B parallel"}
+		c := &teamTestAgent{id: "c", server: s, started: workerStarted, release: workerRelease, reply: "C parallel"}
+		members := []resolvedTeamMember{
+			{AgentID: "a", Name: "A", SessionID: "topic-a", Handle: a},
+			{AgentID: "b", Name: "B", SessionID: "topic-b", Handle: b},
+			{AgentID: "c", Name: "C", SessionID: "topic-c", Handle: c},
+		}
+		run, ctx := testRun("topic")
+		go s.executeTeamRun(httptest.NewRequest("POST", "/", nil).WithContext(ctx), teamChatRequest{TeamID: "team", Message: "大家同时给出独立想法"}, members, "user", run)
+		first, second := awaitStarted(t, workerStarted), awaitStarted(t, workerStarted)
+		if first == second {
+			t.Fatal("parallel workers did not run concurrently")
+		}
+		close(workerRelease)
+		result := awaitRun(t, run)
+		if result.Status != "completed" || !strings.Contains(teamJSON(result.Messages), "B parallel") || !strings.Contains(teamJSON(result.Messages), "C parallel") {
+			t.Fatalf("parallel plan result: %#v", result)
+		}
+	})
 }
 func TestTeamMentionBoundaries(t *testing.T) {
 	members := []resolvedTeamMember{{AgentID: "ann", Name: "Ann"}, {AgentID: "anna", Name: "Anna"}, {AgentID: "writer", Name: "文案"}}
