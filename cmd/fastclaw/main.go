@@ -50,6 +50,14 @@ func (a *apiResolver) LocalAgentManager() *agent.Manager { return a.gw.LocalAgen
 func (a *apiResolver) IsCloudMode() bool                 { return a.gw.IsCloudMode() }
 func (a *apiResolver) InvalidateUser(userID string)      { a.gw.InvalidateUser(userID) }
 
+// InvalidateAccount forwards to the gateway so user-scope mutations
+// (providers, agents.defaults, my-tools) drop both the account's own
+// space and its app_user end-user spaces that inherit from it. Without
+// this method on the resolver, setup.invalidateScope's accountInvalidator
+// type assertion silently fails and cached app_user spaces keep using
+// stale pre-change providers/models until idle eviction.
+func (a *apiResolver) InvalidateAccount(userID string) { a.gw.InvalidateAccount(userID) }
+
 // InvalidateAgent forwards to the gateway so agent-scope mutations
 // (PUT /api/agents/{id} model change, agent-scope provider/setting
 // writes) actually drop the cached UserSpace. Without this method on
