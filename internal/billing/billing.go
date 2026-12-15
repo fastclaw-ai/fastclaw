@@ -29,6 +29,7 @@ import (
 const (
 	KindLLM        = "llm"
 	KindImage      = "image"
+	KindVideo      = "video"
 	KindTTS        = "tts"
 	KindSearch     = "search"
 	KindFetch      = "fetch"

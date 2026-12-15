@@ -111,10 +111,14 @@ func (f *Fal) Execute(ctx context.Context, req toolproviders.Request) (toolprovi
 // falImageSize maps the tool's shape to fal's image_size presets.
 func falImageSize(aspect string) string {
 	switch aspect {
-	case "portrait":
+	case "portrait", "3:4", "2:3":
 		return "portrait_4_3"
-	case "landscape":
+	case "9:16":
+		return "portrait_16_9"
+	case "landscape", "4:3", "3:2":
 		return "landscape_4_3"
+	case "16:9":
+		return "landscape_16_9"
 	default:
 		return "square_hd"
 	}

@@ -1797,6 +1797,7 @@ export interface ToolProviderCatalog {
   label: string;
   needsKey: boolean;
   needsUrl: boolean;
+  defaultEndpoint?: string;
   models: string[];
 }
 

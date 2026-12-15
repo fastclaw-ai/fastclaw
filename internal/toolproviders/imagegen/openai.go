@@ -129,17 +129,17 @@ func (o *OpenAI) Execute(ctx context.Context, req toolproviders.Request) (toolpr
 func openAISize(model, aspect string) string {
 	if strings.HasPrefix(model, "dall-e-3") {
 		switch aspect {
-		case "portrait":
+		case "portrait", "9:16", "2:3", "3:4":
 			return "1024x1792"
-		case "landscape":
+		case "landscape", "16:9", "3:2", "4:3":
 			return "1792x1024"
 		}
 		return "1024x1024"
 	}
 	switch aspect {
-	case "portrait":
+	case "portrait", "9:16", "2:3", "3:4":
 		return "1024x1536"
-	case "landscape":
+	case "landscape", "16:9", "3:2", "4:3":
 		return "1536x1024"
 	}
 	return "1024x1024"

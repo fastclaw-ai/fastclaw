@@ -32,8 +32,24 @@ export function useToolCategoryLabel() {
       web_search: tr("Web Search", "网页搜索"),
       web_fetch: tr("Web Fetch", "网页读取"),
       image_gen: tr("Image Generation", "图像生成"),
+      video_gen: tr("Video Generation", "视频生成"),
       tts: tr("Text-to-Speech", "文本转语音"),
     } as Record<string, string>)[name] || label;
+}
+
+function modelOptionKey(category: string) {
+  return `model:${category}`;
+}
+
+function readCategoryModel(options: Record<string, string> | undefined, category: string): string {
+  if (!options) return "";
+  const scoped = options[modelOptionKey(category)]?.trim();
+  if (scoped) return scoped;
+  // Backward compatibility: older configs stored a single `options.model`.
+  // Only fall back to it when no per-category `model:<cat>` key is present.
+  const hasScoped = Object.keys(options).some((k) => k.startsWith("model:"));
+  if (hasScoped) return "";
+  return options.model?.trim() || "";
 }
 
 export function CategoryPanel({
@@ -59,19 +75,47 @@ export function CategoryPanel({
 }) {
   const { tr } = useLocale();
   const categoryLabel = useToolCategoryLabel();
-  // Which provider's config to render. Default: the first one that
-  // already has a value, else the first provider in the catalog. The
-  // selector only swaps the visible config — every provider's state
-  // is still held in the parent `providers` map so a single Save
-  // persists every key the user has touched.
+  // Which provider's config to render. Default: the primary provider in the
+  // fallback chain, else the first one that already has a saved value, else
+  // the first provider in the catalog.
+  const primaryProviderName = tools.primary?.split("/")[0] || "";
+  const primaryInCatalog = catalog.providers.find((p) => p.name === primaryProviderName);
   const firstConfigured = catalog.providers.find((p) => {
     const s = providers[p.name];
     return (s?.apiKey && s.apiKey.trim()) || keySet?.[p.name] || (s?.endpoint && s.endpoint.trim());
   });
   const [selectedProvider, setSelectedProvider] = useState<string>(
-    firstConfigured?.name || catalog.providers[0]?.name || "",
+    primaryInCatalog?.name || firstConfigured?.name || catalog.providers[0]?.name || "",
   );
   const selected = catalog.providers.find((p) => p.name === selectedProvider);
+  const chainEmpty = !tools.primary && !(tools.fallbacks && tools.fallbacks.length > 0);
+
+  // Auto-populate the fallback chain when it's empty and the user configures
+  // a provider (types key/endpoint or chooses a model), and keep a single-item
+  // chain for the same provider synced as the user edits its model name.
+  const handleProviderChange = (prov: ToolProviderCatalog, patch: Partial<ToolProviderSettings>) => {
+    setProvider(prov.name, patch);
+    if (prov.name === "none") return;
+    const merged: ToolProviderSettings = { ...(providers[prov.name] || {}), ...patch };
+    const typedModel = readCategoryModel(merged.options, catalog.name);
+    const hasCreds =
+      !!(merged.apiKey && merged.apiKey.trim()) ||
+      !!keySet?.[prov.name] ||
+      !!(merged.endpoint && merged.endpoint.trim());
+    const singleForThisProvider =
+      !!tools.primary &&
+      tools.primary.startsWith(`${prov.name}/`) &&
+      !(tools.fallbacks && tools.fallbacks.length > 0);
+    if (chainEmpty) {
+      if (typedModel) {
+        setTools({ primary: `${prov.name}/${typedModel}`, fallbacks: [] });
+      } else if (hasCreds && prov.models.length > 0) {
+        setTools({ primary: `${prov.name}/${prov.models[0]}`, fallbacks: [] });
+      }
+    } else if (singleForThisProvider && patch.options !== undefined && typedModel) {
+      setTools({ primary: `${prov.name}/${typedModel}`, fallbacks: [] });
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -123,10 +167,12 @@ export function CategoryPanel({
               </p>
             ) : selected && (
               <ProviderFields
+                category={catalog.name}
                 provider={selected}
                 settings={providers[selected.name] || {}}
+                primaryRef={tools.primary}
                 keySet={!!keySet?.[selected.name]}
-                onChange={(patch) => setProvider(selected.name, patch)}
+                onChange={(patch) => handleProviderChange(selected, patch)}
               />
             )}
           </div>
@@ -134,30 +180,47 @@ export function CategoryPanel({
       )}
 
       {/* Fallback chain editor */}
-      <ChainEditor catalog={catalog} providers={providers} tools={tools} setTools={setTools} />
+      <ChainEditor
+        catalog={catalog}
+        providers={providers}
+        keySet={keySet}
+        selectedProvider={selectedProvider}
+        tools={tools}
+        setTools={setTools}
+      />
     </div>
   );
 }
 
 function ProviderFields({
+  category,
   provider,
   settings,
+  primaryRef,
   keySet,
   onChange,
 }: {
+  category: string;
   provider: ToolProviderCatalog;
   settings: ToolProviderSettings;
+  primaryRef?: string;
   keySet?: boolean;
   onChange: (patch: Partial<ToolProviderSettings>) => void;
 }) {
   const { tr } = useLocale();
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const defaultModel = settings.options?.model || "";
+  const primaryModel =
+    primaryRef && primaryRef.startsWith(`${provider.name}/`)
+      ? primaryRef.slice(provider.name.length + 1)
+      : "";
+  const defaultModel = readCategoryModel(settings.options, category) || primaryModel;
 
-  const setOption = (k: string, v: string) => {
+  const setModelOption = (v: string) => {
     const opts = { ...(settings.options || {}) };
-    if (v === "") delete opts[k];
-    else opts[k] = v;
+    const key = modelOptionKey(category);
+    if (v === "") delete opts[key];
+    else opts[key] = v;
+    delete opts.model;
     onChange({ options: opts });
   };
 
@@ -173,6 +236,14 @@ function ProviderFields({
             onChange={(e) => onChange({ apiKey: e.target.value })}
             className="font-mono text-sm"
           />
+          {provider.name === "grouter" && (
+            <p className="text-[10px] text-muted-foreground">
+              {tr(
+                "Optional if gRouter is already configured under Models — leaving key or endpoint blank inherits it.",
+                "若已在「模型」中配置过 gRouter，此处密钥和服务地址可留空，会自动沿用。"
+              )}
+            </p>
+          )}
         </div>
       )}
       {provider.needsUrl && (
@@ -180,11 +251,17 @@ function ProviderFields({
           <Label>{tr("Endpoint", "服务地址")}</Label>
           <Input
             type="url"
-            placeholder="https://searxng.example.com"
+            placeholder={provider.defaultEndpoint || "https://searxng.example.com"}
             value={settings.endpoint || ""}
             onChange={(e) => onChange({ endpoint: e.target.value })}
             className="font-mono text-sm"
           />
+          {provider.defaultEndpoint && (
+            <p className="text-[10px] text-muted-foreground">
+              {tr("Leave blank to use default:", "留空则使用默认地址：")}{" "}
+              <code className="font-mono">{provider.defaultEndpoint}</code>
+            </p>
+          )}
         </div>
       )}
       {provider.models.length > 1 && (
@@ -192,7 +269,7 @@ function ProviderFields({
           <Label>{tr("Default model", "默认模型")}</Label>
           <Input
             value={defaultModel}
-            onChange={(e) => setOption("model", e.target.value)}
+            onChange={(e) => setModelOption(e.target.value)}
             placeholder={provider.models[0]}
             className="font-mono text-sm"
           />
@@ -202,7 +279,13 @@ function ProviderFields({
             {provider.models.map((m, i) => (
               <span key={m}>
                 {i > 0 && ", "}
-                <code className="font-mono">{m}</code>
+                <button
+                  type="button"
+                  onClick={() => setModelOption(m)}
+                  className="font-mono underline decoration-dotted underline-offset-2 hover:text-foreground"
+                >
+                  {m}
+                </button>
               </span>
             ))}
             .
@@ -251,7 +334,7 @@ function AdvancedOptionsEditor({
     onChange(next);
   };
 
-  const entries = Object.entries(options).filter(([k]) => k !== "model");
+  const entries = Object.entries(options).filter(([k]) => k !== "model" && !k.startsWith("model:"));
 
   return (
     <div className="rounded-md border border-border/70 bg-muted/20 p-3 space-y-2">
@@ -309,31 +392,39 @@ function AdvancedOptionsEditor({
 function ChainEditor({
   catalog,
   providers,
+  keySet,
+  selectedProvider,
   tools,
   setTools,
 }: {
   catalog: ToolCategoryCatalog;
   providers: Record<string, ToolProviderSettings>;
+  keySet?: Record<string, boolean>;
+  selectedProvider: string;
   tools: ToolCategorySettings;
   setTools: (patch: Partial<ToolCategorySettings>) => void;
 }) {
   const { tr } = useLocale();
   // Each provider contributes at most one chain option, using whichever
-  // model the admin actually configured in the Default model input.
-  // Providers with a single catalog model (e.g. the None sentinel, or
-  // built-ins that don't expose a model knob) are auto-configured with
-  // that one option so they remain pickable without the admin having
-  // to type anything. Providers with multiple models and no typed
-  // default are skipped — keeping the dropdown short and avoiding chain
-  // entries that reference models the admin hasn't actively chosen.
+  // model the admin configured in the Default model input. Single-model
+  // providers and the currently selected / configured provider also fall
+  // back to their first suggested model so they are immediately pickable
+  // without forcing the user to re-type the placeholder.
   const refOptions = useMemo(() => {
     const opts: { value: string; label: string }[] = [];
     for (const p of catalog.providers) {
-      const typed = providers[p.name]?.options?.model?.trim();
+      const typed = readCategoryModel(providers[p.name]?.options, catalog.name);
+      const s = providers[p.name];
+      const configured =
+        !!(s?.apiKey && s.apiKey.trim()) ||
+        !!keySet?.[p.name] ||
+        !!(s?.endpoint && s.endpoint.trim());
       let model = "";
       if (typed) {
         model = typed;
       } else if (p.models.length === 1) {
+        model = p.models[0];
+      } else if ((p.name === selectedProvider || configured) && p.models.length > 0) {
         model = p.models[0];
       } else {
         continue;
@@ -341,7 +432,7 @@ function ChainEditor({
       opts.push({ value: `${p.name}/${model}`, label: `${p.label} — ${model}` });
     }
     return opts;
-  }, [catalog, providers]);
+  }, [catalog, providers, keySet, selectedProvider]);
 
   const autoFallback = tools.autoFallback !== false;
   const chain = [tools.primary, ...(tools.fallbacks || [])].filter(Boolean) as string[];

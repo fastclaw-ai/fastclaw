@@ -59,7 +59,24 @@ export default function ConsoleToolsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const handleSave = async (nextTools = tools) => {
+  const handleSave = async (nextTools = tools, allowEmptyActive = false) => {
+    const curCat = cfg?.categories.find((c) => c.name === active);
+    const activeSettings = curCat ? nextTools[curCat.name] : undefined;
+    if (
+      !allowEmptyActive &&
+      curCat &&
+      activeSettings !== undefined &&
+      !activeSettings.primary &&
+      !(activeSettings.fallbacks && activeSettings.fallbacks.length > 0)
+    ) {
+      setError(
+        tr(
+          "Add at least one provider to the fallback chain below before saving (or click 'Use the system's').",
+          "请先在下方回退链中添加至少一个服务商再保存（或点击「改用系统配置」）。",
+        ),
+      );
+      return;
+    }
     setSaving(true);
     setError(null);
     try {
@@ -166,7 +183,7 @@ export default function ConsoleToolsPage() {
                     const next = { ...tools };
                     delete next[activeCat.name];
                     setTools(next);
-                    handleSave(next);
+                    handleSave(next, true);
                   }}
                 >
                   <Undo2 className="h-4 w-4 mr-2" />

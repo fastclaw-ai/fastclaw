@@ -1066,6 +1066,15 @@ func (a *Agent) RegisterImageGenChain(chain *toolproviders.Chain) {
 	})
 }
 
+// RegisterVideoGenChain exposes the video_gen tool to this agent.
+// Generated videos are stored in the calling chat's workspace.
+func (a *Agent) RegisterVideoGenChain(chain *toolproviders.Chain) {
+	tools.RegisterVideoGenChain(a.registry, chain, &tools.ImageFiles{
+		Save: a.writeSessionFileBytes,
+		Load: a.loadSessionFile,
+	})
+}
+
 // RegisterWebFetchChain swaps the agent's web_fetch backend for a
 // provider chain (e.g. direct → jina → firecrawl). Pass nil to keep the
 // legacy direct-only fetcher already wired during agent construction.
@@ -2818,6 +2827,7 @@ func (a *Agent) handleMessage(ctx context.Context, msg bus.InboundMessage) strin
 	// per-turn chatter's row, not the UserSpace owner — see
 	// Registry.systemFileUserID for the routing rule.
 	a.registry.SetChatterUserID(chatterUID)
+	a.registry.SetTurnParams(msg.Params)
 	// The chatter's connected third-party accounts (internal/connectors):
 	// mounted only where they may be used; see mountConnectors.
 	connectorNote := a.mountConnectors(ctx, msg, chatterUID, sess.SessionKey())
@@ -4150,6 +4160,8 @@ func (a *Agent) RegisteredTools() []tools.ToolInfo {
 // useful for chatbot products; everything else belongs in a plugin.
 var chatbotBuiltinAllowlist = []string{
 	"image_gen",
+	"image_edit",
+	"video_gen",
 	"tts",
 	"write_file",
 	"edit_file",
