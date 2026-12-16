@@ -37,19 +37,105 @@ type anthropicMessage struct {
 	Content json.RawMessage `json:"content"`
 }
 
+type anthropicCacheControl struct {
+	Type string `json:"type"`
+}
+
+type anthropicSystemBlock struct {
+	Type         string                 `json:"type"`
+	Text         string                 `json:"text"`
+	CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
+}
+
 type anthropicTool struct {
-	Name        string      `json:"name"`
-	Description string      `json:"description"`
-	InputSchema interface{} `json:"input_schema"`
+	Name         string                 `json:"name"`
+	Description  string                 `json:"description"`
+	InputSchema  interface{}            `json:"input_schema"`
+	CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
 }
 
 type anthropicRequest struct {
 	Model     string             `json:"model"`
 	Messages  []anthropicMessage `json:"messages"`
-	System    string             `json:"system,omitempty"`
+	System    interface{}        `json:"system,omitempty"`
 	MaxTokens int                `json:"max_tokens"`
 	Stream    bool               `json:"stream"`
 	Tools     []anthropicTool    `json:"tools,omitempty"`
+}
+
+// supportsAnthropicPromptCaching reports whether the target Anthropic endpoint
+// supports structured system blocks and ephemeral cache_control breakpoints.
+// Official Anthropic API and Claude models support prompt caching; third-party
+// Anthropic-compat relays for non-Claude models (e.g. DeepSeek /anthropic) may
+// reject array system payloads or unknown cache_control fields.
+func supportsAnthropicPromptCaching(apiBase, model string) bool {
+	if isDeepSeekAnthropic(apiBase, model) {
+		return false
+	}
+	lowerBase := strings.ToLower(apiBase)
+	lowerModel := strings.ToLower(StripProviderPrefix(model))
+	if strings.Contains(lowerBase, "api.anthropic.com") {
+		return true
+	}
+	return strings.HasPrefix(lowerModel, "claude")
+}
+
+// splitAnthropicSystem separates the first (static) system message from any
+// trailing per-turn dynamic system notes so the static prompt gets its own
+// ephemeral cache breakpoint while dynamic notes stay uncached after it.
+func splitAnthropicSystem(msgs []Message) (staticPart, dynamicPart string) {
+	var parts []string
+	for _, m := range msgs {
+		if m.Role != "system" {
+			continue
+		}
+		if strings.TrimSpace(m.Content) == "" {
+			continue
+		}
+		parts = append(parts, m.Content)
+	}
+	if len(parts) == 0 {
+		return "", ""
+	}
+	staticPart = parts[0]
+	if len(parts) > 1 {
+		dynamicPart = strings.Join(parts[1:], "\n\n")
+	}
+	return staticPart, dynamicPart
+}
+
+// applyAnthropicMessageCacheBreakpoint attaches cache_control: ephemeral to the
+// last content block of the last user message (including tool_result batches).
+// In multi-step agent loops this caches the entire conversation prefix across
+// consecutive tool iterations.
+func applyAnthropicMessageCacheBreakpoint(msgs []anthropicMessage) {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role != "user" {
+			continue
+		}
+		// Array of content blocks (e.g. tool_result or multimodal blocks).
+		var blocks []map[string]interface{}
+		if err := json.Unmarshal(msgs[i].Content, &blocks); err == nil && len(blocks) > 0 {
+			blocks[len(blocks)-1]["cache_control"] = map[string]string{"type": "ephemeral"}
+			if encoded, err := json.Marshal(blocks); err == nil {
+				msgs[i].Content = encoded
+			}
+			return
+		}
+		// Plain string content -> upgrade to a single text block with cache_control.
+		var text string
+		if err := json.Unmarshal(msgs[i].Content, &text); err == nil && text != "" {
+			upgraded := []map[string]interface{}{{
+				"type":          "text",
+				"text":          text,
+				"cache_control": map[string]string{"type": "ephemeral"},
+			}}
+			if encoded, err := json.Marshal(upgraded); err == nil {
+				msgs[i].Content = encoded
+			}
+			return
+		}
+	}
 }
 
 // toAnthropicMessages converts provider Messages to Anthropic wire format.
@@ -149,37 +235,42 @@ func toAnthropicMessages(msgs []Message) (string, []anthropicMessage) {
 		// Assistant messages with tool calls. orphanAssistant flags
 		// the message whose tool_calls have no matching tool_result
 		// run — emit text-only in that case so the API doesn't reject
-		// the request for a dangling tool_use.
-		if m.Role == "assistant" && len(m.ToolCalls) > 0 && !orphanAssistant[i] {
-			var blocks []interface{}
-			if tb := thinkingBlockFor(m); tb != nil {
-				blocks = append(blocks, tb)
+		// the request for a dangling tool_use. Use assistantToolCalls
+		// (the same helper findOrphanToolCalls uses) so legacy
+		// RawAssistant-only tool_calls also emit tool_use blocks
+		// whenever their tool replies are kept.
+		if m.Role == "assistant" && !orphanAssistant[i] {
+			if tcs := assistantToolCalls(m); len(tcs) > 0 {
+				var blocks []interface{}
+				if tb := thinkingBlockFor(m); tb != nil {
+					blocks = append(blocks, tb)
+				}
+				if m.Content != "" {
+					blocks = append(blocks, map[string]interface{}{
+						"type": "text",
+						"text": m.Content,
+					})
+				}
+				for _, tc := range tcs {
+					// Anthropic rejects tool_use blocks whose input isn't a
+					// JSON object — `Arguments` can land here as "" (model
+					// streamed a tool_use with empty input and no
+					// input_json_delta events ever fired), as `null`, or as
+					// a bare value like a string. Coerce all of those to an
+					// empty object so the historical message replays
+					// successfully. Real inputs round-trip unchanged.
+					input := parseToolInput(tc.Function.Arguments)
+					blocks = append(blocks, map[string]interface{}{
+						"type":  "tool_use",
+						"id":    tc.ID,
+						"name":  tc.Function.Name,
+						"input": input,
+					})
+				}
+				am.Content, _ = json.Marshal(blocks)
+				out = append(out, am)
+				continue
 			}
-			if m.Content != "" {
-				blocks = append(blocks, map[string]interface{}{
-					"type": "text",
-					"text": m.Content,
-				})
-			}
-			for _, tc := range m.ToolCalls {
-				// Anthropic rejects tool_use blocks whose input isn't a
-				// JSON object — `Arguments` can land here as "" (model
-				// streamed a tool_use with empty input and no
-				// input_json_delta events ever fired), as `null`, or as
-				// a bare value like a string. Coerce all of those to an
-				// empty object so the historical message replays
-				// successfully. Real inputs round-trip unchanged.
-				input := parseToolInput(tc.Function.Arguments)
-				blocks = append(blocks, map[string]interface{}{
-					"type":  "tool_use",
-					"id":    tc.ID,
-					"name":  tc.Function.Name,
-					"input": input,
-				})
-			}
-			am.Content, _ = json.Marshal(blocks)
-			out = append(out, am)
-			continue
 		}
 
 		// Regular text content
@@ -345,7 +436,8 @@ func thinkingBlockFor(m Message) map[string]interface{} {
 }
 
 func (p *AnthropicProvider) buildRequest(ctx context.Context, messages []Message, tools []Tool, model string, maxTokens int, temperature float64, stream bool) (*http.Request, error) {
-	system, anthropicMsgs := toAnthropicMessages(messages)
+	normalized := TransformMessages(messages)
+	system, anthropicMsgs := toAnthropicMessages(normalized)
 	if isDeepSeekAnthropic(p.apiBase, model) {
 		anthropicMsgs = withEmptyThinking(anthropicMsgs)
 	}
@@ -360,10 +452,37 @@ func (p *AnthropicProvider) buildRequest(ctx context.Context, messages []Message
 	// rarely meaningfully tuned per-agent, so drop it on the wire across
 	// the board rather than gating per-model.
 	_ = temperature
+	useCache := supportsAnthropicPromptCaching(p.apiBase, model)
+
+	var systemPayload interface{}
+	if useCache {
+		staticSys, dynamicSys := splitAnthropicSystem(normalized)
+		if staticSys != "" {
+			blocks := []anthropicSystemBlock{{
+				Type:         "text",
+				Text:         staticSys,
+				CacheControl: &anthropicCacheControl{Type: "ephemeral"},
+			}}
+			if dynamicSys != "" {
+				blocks = append(blocks, anthropicSystemBlock{
+					Type: "text",
+					Text: dynamicSys,
+				})
+			}
+			systemPayload = blocks
+		}
+	} else if system != "" {
+		systemPayload = system
+	}
+
+	if useCache {
+		applyAnthropicMessageCacheBreakpoint(anthropicMsgs)
+	}
+
 	req := anthropicRequest{
 		Model:     StripProviderPrefix(model),
 		Messages:  anthropicMsgs,
-		System:    system,
+		System:    systemPayload,
 		MaxTokens: maxTokens,
 		Stream:    stream,
 	}
@@ -375,6 +494,9 @@ func (p *AnthropicProvider) buildRequest(ctx context.Context, messages []Message
 				Description: t.Function.Description,
 				InputSchema: t.Function.Parameters,
 			})
+		}
+		if useCache {
+			req.Tools[len(req.Tools)-1].CacheControl = &anthropicCacheControl{Type: "ephemeral"}
 		}
 	}
 
@@ -494,10 +616,11 @@ func (p *AnthropicProvider) ChatStream(ctx context.Context, messages []Message, 
 	reader := NewStreamReader(ch)
 
 	go func() {
-		defer resp.Body.Close()
+		body := wrapStreamIdleTimeout(resp.Body)
+		defer body.Close()
 		defer close(ch)
 
-		scanner := bufio.NewScanner(resp.Body)
+		scanner := bufio.NewScanner(body)
 		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 
 		type blockState struct {
@@ -511,13 +634,17 @@ func (p *AnthropicProvider) ChatStream(ctx context.Context, messages []Message, 
 		blocks := make(map[int]*blockState)
 		var usage Usage
 		truncated := false
+		sawStop := false
 
 		for scanner.Scan() {
 			line := scanner.Text()
-			if !strings.HasPrefix(line, "data: ") {
+			if !strings.HasPrefix(line, "data:") {
 				continue
 			}
-			data := strings.TrimPrefix(line, "data: ")
+			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if data == "" {
+				continue
+			}
 
 			var event anthropicSSEEvent
 			if err := json.Unmarshal([]byte(data), &event); err != nil {
@@ -584,7 +711,22 @@ func (p *AnthropicProvider) ChatStream(ctx context.Context, messages []Message, 
 					}
 				}
 
+			case "error":
+				var errEvt struct {
+					Error struct {
+						Type    string `json:"type"`
+						Message string `json:"message"`
+					} `json:"error"`
+				}
+				if json.Unmarshal([]byte(data), &errEvt) == nil && (errEvt.Error.Message != "" || errEvt.Error.Type != "") {
+					reader.SetErr(fmt.Errorf("API stream error (%s): %s", errEvt.Error.Type, errEvt.Error.Message))
+				} else {
+					reader.SetErr(fmt.Errorf("API stream error: %s", data))
+				}
+				return
+
 			case "message_stop":
+				sawStop = true
 				var toolCalls []ToolCall
 				var thinkingText, thinkingSig string
 				for i := 0; i < len(blocks); i++ {
@@ -628,6 +770,8 @@ func (p *AnthropicProvider) ChatStream(ctx context.Context, messages []Message, 
 
 		if err := scanner.Err(); err != nil {
 			reader.SetErr(fmt.Errorf("read stream: %w", err))
+		} else if !sawStop && ctx.Err() == nil {
+			reader.SetErr(fmt.Errorf("read stream: ended before message_stop: %w", io.ErrUnexpectedEOF))
 		}
 	}()
 
@@ -654,10 +798,13 @@ func (p *AnthropicProvider) parseSSE(body io.Reader) (*Response, error) {
 
 	for scanner.Scan() {
 		line := scanner.Text()
-		if !strings.HasPrefix(line, "data: ") {
+		if !strings.HasPrefix(line, "data:") {
 			continue
 		}
-		data := strings.TrimPrefix(line, "data: ")
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "" {
+			continue
+		}
 
 		var event anthropicSSEEvent
 		if err := json.Unmarshal([]byte(data), &event); err != nil {
@@ -714,6 +861,18 @@ func (p *AnthropicProvider) parseSSE(body io.Reader) (*Response, error) {
 					}
 				}
 			}
+
+		case "error":
+			var errEvt struct {
+				Error struct {
+					Type    string `json:"type"`
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if json.Unmarshal([]byte(data), &errEvt) == nil && (errEvt.Error.Message != "" || errEvt.Error.Type != "") {
+				return nil, fmt.Errorf("API stream error (%s): %s", errEvt.Error.Type, errEvt.Error.Message)
+			}
+			return nil, fmt.Errorf("API stream error: %s", data)
 
 		case "message_stop":
 			// Done

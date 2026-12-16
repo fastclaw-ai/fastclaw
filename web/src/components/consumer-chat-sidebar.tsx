@@ -50,6 +50,7 @@ export interface ConsumerAgentItem {
   preview?: string;
   avatarUrl?: string;
   sessionId?: string;
+  createdAt?: number;
   updatedAt?: number;
   // A turn is in flight in one of its chats (server-reported).
   running?: boolean;
@@ -239,9 +240,9 @@ export function ConsumerChatSidebar({
   const filteredTeams = teams;
   const entries = React.useMemo(
     () => [
-      ...filteredTeams.map((team) => ({ kind: "team" as const, id: `team-${team.id}`, updatedAt: team.updatedAt || 0, team })),
-      ...agents.map((agent) => ({ kind: "agent" as const, id: agent.id, updatedAt: agent.updatedAt || 0, agent })),
-    ].sort((a, b) => b.updatedAt - a.updatedAt),
+      ...filteredTeams.map((team) => ({ kind: "team" as const, id: `team-${team.id}`, createdAt: team.createdAt || 0, team })),
+      ...agents.map((agent) => ({ kind: "agent" as const, id: agent.id, createdAt: agent.createdAt || 0, agent })),
+    ].sort((a, b) => (b.createdAt - a.createdAt) || a.id.localeCompare(b.id)),
     [agents, filteredTeams],
   );
   const visibleEntries = React.useMemo(
@@ -277,8 +278,8 @@ export function ConsumerChatSidebar({
     window.history.pushState(null, "", chatHref(sessionId));
   };
 
-  // Groups and Agents share one list, newest activity first — a group
-  // isn't pinned above private chats.
+  // Groups and Agents share one list in stable creation order so rows never
+  // jump around while conversations are updating.
   const renderTeamRow = (team: ConsumerTeamItem) => {
         const members = team.agents
           .map((id) => agents.find((agent) => agent.id === id))

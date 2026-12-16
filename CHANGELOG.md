@@ -5,6 +5,39 @@ action on upgrade — read those notes before deploying.
 
 ## [Unreleased]
 
+### Security — block sandbox symlink escapes and enforce host FS boundary
+
+Hardened every host-side filesystem boundary that touches RW-mounted sandbox
+directories (`/workspace` and `/root/.agents/skills`) using Go's `os.OpenRoot`
+and explicit symlink rejection:
+
+- **Skills & file tools**: `writeSkillToHost`, sandbox `RouteSkillStore` reads,
+  `resolvePathSandboxed`, `load_skill`, `SkillsLoader`, `scanSkillsDir`,
+  `readMySkills`, and skill object-store sync (`SyncSkillUp` / `MirrorSkillsUp` /
+  `HydrateSkillsDown`) now confine access inside the target root and reject
+  symlinks (including dangling symlinks) and `..` traversal.
+- **Workspace storage & snapshots**: `workspace.LocalFS`, HTTP fallback file
+  handlers, `DockerExecutor.SnapshotWorkspace`, and `WorkspaceSync` now confine
+  operations via `os.OpenRoot` and skip/reject symlinks so containers cannot
+  escape `/workspace` or cross into sibling sessions.
+- **Docker skill mounts**: `DockerSandbox.Create` and `appendSkillMounts` now
+  skip symlinks and validate real paths before emitting `-v` bind mounts.
+- **Enforced sandbox routing**: `routeFor` now checks `buildinfo.IsSandboxEnforced()`
+  (covering `FASTCLAW_SANDBOX_ENFORCE=1` and the admin force-sandbox toggle)
+  and denies `RouteHostFS` to non-admin guests; `hostHomePath` and
+  `isFastClawInternalPath` normalize paths and resolve symlinks before checking
+  protected roots.
+
+### Fixed — knowledge file names in Chinese and other scripts
+
+Uploading a knowledge file named in Chinese (or any non-Latin script)
+no longer turns the name into dashes (`客户手册.md` was stored as
+`----.md`). Letters and digits from every script are kept; long names
+are cut on a character boundary and keep their extension. Files
+uploaded before this fix keep their dashed names: delete and re-upload
+them (re-uploading without deleting matches the old copy by content and
+keeps its name).
+
 ### Added — tool settings per account (Console → Tools)
 
 Console → Tools now has every tool category System → Tools has (web

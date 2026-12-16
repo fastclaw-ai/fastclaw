@@ -24,7 +24,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Bot, Plus, Trash2, ImagePlus, Pencil, MoreHorizontal } from "lucide-react";
+import { Bot, Check, Copy, Plus, Trash2, ImagePlus, Pencil, MoreHorizontal } from "lucide-react";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -104,6 +104,25 @@ export default function AgentsPage() {
 
   // Bumped after avatar upload so <img> re-fetches the new file.
   const [avatarBust, setAvatarBust] = useState<Record<string, number>>({});
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  const handleCopyId = async (id: string) => {
+    try {
+      await navigator.clipboard.writeText(id);
+      setCopiedId(id);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedId(null), 2000);
+    } catch {
+      // clipboard blocked
+    }
+  };
 
   // Create dialog state
   const [newName, setNewName] = useState("");
@@ -290,7 +309,25 @@ export default function AgentsPage() {
                 <AgentAvatar agent={agent} bust={avatarBust[agent.id]} size={44} round />
                 <div className="min-w-0">
                   <p className="truncate text-base font-semibold">{agent.name || agent.id}</p>
-                  <p className="mt-0.5 truncate font-mono text-xs text-muted-foreground">{agent.id}</p>
+                  <div className="mt-0.5 flex min-w-0 items-center gap-1">
+                    <p className="truncate font-mono text-xs text-muted-foreground">{agent.id}</p>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleCopyId(agent.id);
+                      }}
+                      title={copiedId === agent.id ? tr("Copied", "已复制") : tr("Copy Agent ID", "复制 Agent ID")}
+                      aria-label={tr("Copy Agent ID", "复制 Agent ID")}
+                      className="inline-flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground/70 transition-colors hover:bg-muted hover:text-foreground"
+                    >
+                      {copiedId === agent.id ? (
+                        <Check className="size-3 text-emerald-600 dark:text-emerald-400" />
+                      ) : (
+                        <Copy className="size-3" />
+                      )}
+                    </button>
+                  </div>
                 </div>
               </div>
               {/* Public is a corner tag; it gives way to the ⋯ menu on

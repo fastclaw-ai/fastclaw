@@ -134,39 +134,47 @@ func (s *Server) handleListAgentSkills(w http.ResponseWriter, r *http.Request) {
 // the agent-scoped one falling back to "first non-# line" which then
 // surfaced the literal `---` frontmatter delimiter as the description.
 func scanSkillsDir(dir string) []map[string]any {
+	dirRoot, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil
+	}
+	defer dirRoot.Close()
+
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil
 	}
 	var out []map[string]any
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if !entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
 			continue
 		}
 		name := entry.Name()
-		skillPath := filepath.Join(dir, name, "SKILL.md")
+		relSkillMD := filepath.Join(name, "SKILL.md")
 		desc := ""
 		var envSpec []agent.SkillEnvSpec
-		if data, readErr := os.ReadFile(skillPath); readErr == nil {
-			fm, body := agent.SplitSkillFrontmatter(data)
-			if fm != nil {
-				if fm.Description != "" {
-					desc = fm.Description
+		if info, lerr := dirRoot.Lstat(relSkillMD); lerr == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular() {
+			if data, readErr := dirRoot.ReadFile(relSkillMD); readErr == nil {
+				fm, body := agent.SplitSkillFrontmatter(data)
+				if fm != nil {
+					if fm.Description != "" {
+						desc = fm.Description
+					}
+					// Top-level `env:` shortcut wins; fall back to the
+					// namespaced metadata.fastclaw|openclaw.env form.
+					if len(fm.Env) > 0 {
+						envSpec = fm.Env
+					} else if meta := agent.ParseSkillMetadata(&fm.Metadata); meta != nil && meta.Meta() != nil {
+						envSpec = meta.Meta().Env
+					}
 				}
-				// Top-level `env:` shortcut wins; fall back to the
-				// namespaced metadata.fastclaw|openclaw.env form.
-				if len(fm.Env) > 0 {
-					envSpec = fm.Env
-				} else if meta := agent.ParseSkillMetadata(&fm.Metadata); meta != nil && meta.Meta() != nil {
-					envSpec = meta.Meta().Env
-				}
-			}
-			if desc == "" {
-				for _, line := range strings.SplitN(body, "\n", 5) {
-					line = strings.TrimSpace(line)
-					if line != "" && !strings.HasPrefix(line, "#") {
-						desc = line
-						break
+				if desc == "" {
+					for _, line := range strings.SplitN(body, "\n", 5) {
+						line = strings.TrimSpace(line)
+						if line != "" && !strings.HasPrefix(line, "#") {
+							desc = line
+							break
+						}
 					}
 				}
 			}

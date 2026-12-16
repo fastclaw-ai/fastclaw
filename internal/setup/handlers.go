@@ -959,7 +959,7 @@ func sendProviderTestRequest(ctx context.Context, req testProviderRequest, testU
 		httpReq.Header.Set("Authorization", "Bearer "+req.APIKey)
 	}
 	provider.SetAppIdentityHeaders(httpReq.Header)
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := &http.Client{Timeout: 60 * time.Second}
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		return nil, 0, err
@@ -1664,6 +1664,60 @@ func (s *Server) handleChatTodo(w http.ResponseWriter, r *http.Request) {
 // is wired. Bare path-string interface used only by the todo endpoint
 // — workspaceStore.Get expects (projectID, chatID) but here we already
 // baked them into the path, so pass empties.
+// openWorkspaceFileNoSymlink opens relPath inside rootDir through an os.Root
+// while rejecting any traversal or symlink component along the path. Because
+// Docker sandboxes bind-mount workspace dirs RW, direct host reads must never
+// follow symlinks created inside a container.
+func openWorkspaceFileNoSymlink(rootDir, relPath string) (*os.File, os.FileInfo, error) {
+	norm := filepath.ToSlash(relPath)
+	for strings.HasPrefix(norm, "/") {
+		norm = norm[1:]
+	}
+	clean := filepath.Clean(filepath.FromSlash(norm))
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || filepath.IsAbs(clean) {
+		return nil, nil, fmt.Errorf("path escape")
+	}
+	wsRoot, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer wsRoot.Close()
+
+	parts := strings.Split(filepath.ToSlash(clean), "/")
+	cur := ""
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		if cur == "" {
+			cur = part
+		} else {
+			cur = cur + "/" + part
+		}
+		info, lerr := wsRoot.Lstat(cur)
+		if lerr != nil {
+			return nil, nil, lerr
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, nil, fmt.Errorf("path escape")
+		}
+	}
+	f, err := wsRoot.Open(clean)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	if info.IsDir() {
+		f.Close()
+		return nil, nil, fmt.Errorf("is a directory")
+	}
+	return f, info, nil
+}
+
 func (s *Server) readWorkspaceFileBytes(ctx context.Context, agentID, relPath string) ([]byte, error) {
 	if s.workspaceStore != nil {
 		rc, err := s.workspaceStore.Get(ctx, agentID, "", "", relPath)
@@ -1678,11 +1732,12 @@ func (s *Server) readWorkspaceFileBytes(ctx context.Context, agentID, relPath st
 		return nil, err
 	}
 	root := filepath.Join(home, "workspaces", agentID)
-	abs := filepath.Join(root, filepath.Clean("/"+relPath))
-	if !strings.HasPrefix(abs, root+string(os.PathSeparator)) {
-		return nil, fmt.Errorf("path escape")
+	f, _, err := openWorkspaceFileNoSymlink(root, relPath)
+	if err != nil {
+		return nil, err
 	}
-	return os.ReadFile(abs)
+	defer f.Close()
+	return io.ReadAll(f)
 }
 
 // parseTodoMarkdown extracts checkbox lines from a todo.md body and

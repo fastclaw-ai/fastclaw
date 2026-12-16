@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -49,14 +50,29 @@ func makeLoadSkill(r *Registry, skillDirs []string) ToolFunc {
 		if args.Name == "" {
 			return "", fmt.Errorf("skill name is required")
 		}
+		if args.Name == "." || args.Name == ".." || strings.ContainsAny(args.Name, `/\`) {
+			return "", fmt.Errorf("invalid skill name %q", args.Name)
+		}
 
-		// Search through directories in priority order
+		// Search through directories in priority order. Each dir is opened
+		// via os.OpenRoot with symlink rejection so a sandbox container with
+		// RW access to the user's skills dir cannot plant a symlink to read
+		// host files through load_skill.
+		relSkillMD := filepath.Join(args.Name, "SKILL.md")
 		for _, dir := range skillDirs {
 			if dir == "" {
 				continue
 			}
-			skillPath := filepath.Join(dir, args.Name, "SKILL.md")
-			data, err := os.ReadFile(skillPath)
+			dirRoot, err := os.OpenRoot(dir)
+			if err != nil {
+				continue
+			}
+			if err := rejectSymlinksInRoot(dirRoot, relSkillMD); err != nil {
+				dirRoot.Close()
+				continue
+			}
+			data, err := dirRoot.ReadFile(relSkillMD)
+			dirRoot.Close()
 			if err == nil {
 				if r.isPersonalSkillDir(dir) {
 					return personalSkillContent(dir, args.Name, data), nil
@@ -95,17 +111,23 @@ func personalSkillContent(dir, name string, data []byte) string {
 	base := "skills/" + name
 	content := strings.ReplaceAll(string(data), "{baseDir}", base)
 	var files []string
-	root := filepath.Join(dir, name)
-	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() || len(files) >= 50 {
-			return nil
+	if dirRoot, err := os.OpenRoot(dir); err == nil {
+		defer dirRoot.Close()
+		if err := rejectSymlinksInRoot(dirRoot, name); err == nil {
+			if skillRoot, err := dirRoot.OpenRoot(name); err == nil {
+				defer skillRoot.Close()
+				_ = fs.WalkDir(skillRoot.FS(), ".", func(p string, d fs.DirEntry, err error) error {
+					if err != nil || d.IsDir() || d.Type()&fs.ModeSymlink != 0 || len(files) >= 50 {
+						return nil
+					}
+					if p != "." && p != "SKILL.md" {
+						files = append(files, base+"/"+p)
+					}
+					return nil
+				})
+			}
 		}
-		rel, rerr := filepath.Rel(root, p)
-		if rerr == nil && rel != "SKILL.md" {
-			files = append(files, base+"/"+filepath.ToSlash(rel))
-		}
-		return nil
-	})
+	}
 	head := "[The person's own skill " + name + " (they added it themselves). Follow it for their requests."
 	if len(files) > 0 {
 		head += " Its other files — read them with read_file at these paths when the instructions refer to them: " + strings.Join(files, ", ") + "."

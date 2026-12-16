@@ -42,6 +42,9 @@ type LifecyclePool struct {
 	// lazy-creation re-hydrates from the durable store).
 	lastUsed map[string]time.Time
 	hydrated map[string]bool
+	// inFlight tracks active sandbox operations per key so evictIdle
+	// never destroys a container while a long-running exec is still inside it.
+	inFlight map[string]int
 	// scopes maps the same composite key back to (agentID, sessionID) so
 	// flush + release paths can talk to the right workspace scope without
 	// re-parsing the key.
@@ -79,6 +82,7 @@ func NewLifecyclePool(inner ExecutorPool, idleTTL, sweep time.Duration) *Lifecyc
 		sweep:    sweep,
 		lastUsed: make(map[string]time.Time),
 		hydrated: make(map[string]bool),
+		inFlight: make(map[string]int),
 		scopes:   make(map[string]sandboxScope),
 		stopCh:   make(chan struct{}),
 		done:     make(chan struct{}),
@@ -142,6 +146,9 @@ func (p *LifecyclePool) evictIdle() {
 	p.mu.Lock()
 	toEvict := make([]sandboxScope, 0)
 	for k, t := range p.lastUsed {
+		if p.inFlight[k] > 0 {
+			continue
+		}
 		if t.Before(cutoff) {
 			toEvict = append(toEvict, p.scopes[k])
 		}
@@ -251,6 +258,7 @@ func (p *LifecyclePool) Release(agentID, projectID, sessionID string) error {
 	p.mu.Lock()
 	delete(p.lastUsed, k)
 	delete(p.hydrated, k)
+	delete(p.inFlight, k)
 	delete(p.scopes, k)
 	p.mu.Unlock()
 	return p.inner.Release(agentID, projectID, sessionID)
@@ -271,6 +279,7 @@ func (p *LifecyclePool) CloseAll() {
 	p.mu.Lock()
 	p.lastUsed = make(map[string]time.Time)
 	p.hydrated = make(map[string]bool)
+	p.inFlight = make(map[string]int)
 	p.scopes = make(map[string]sandboxScope)
 	p.mu.Unlock()
 }
@@ -311,6 +320,30 @@ func (p *LifecyclePool) getInner(ctx context.Context, sc sandboxScope) (Executor
 	return ex, nil
 }
 
+func (p *LifecyclePool) beginOp(sc sandboxScope) {
+	k := poolKey(sc.agentID, sc.projectID, sc.sessionID)
+	p.mu.Lock()
+	p.inFlight[k]++
+	if _, live := p.scopes[k]; live {
+		p.lastUsed[k] = time.Now()
+	}
+	p.mu.Unlock()
+}
+
+func (p *LifecyclePool) endOp(sc sandboxScope) {
+	k := poolKey(sc.agentID, sc.projectID, sc.sessionID)
+	p.mu.Lock()
+	if n := p.inFlight[k] - 1; n > 0 {
+		p.inFlight[k] = n
+	} else {
+		delete(p.inFlight, k)
+	}
+	if _, live := p.scopes[k]; live {
+		p.lastUsed[k] = time.Now()
+	}
+	p.mu.Unlock()
+}
+
 // lazyExecutor is what Get() hands back. Each tool call routes through
 // pool.getInner which (a) refreshes the idle timer and (b) lazily creates
 // the real sandbox if this is the first call since last eviction.
@@ -326,6 +359,8 @@ func (l *lazyExecutor) Exec(ctx context.Context, command string, timeout time.Du
 		billing.Estimate{Units: timeout.Seconds(), Unit: "second"}); err != nil {
 		return "", err
 	}
+	l.pool.beginOp(l.scope)
+	defer l.pool.endOp(l.scope)
 	ex, err := l.pool.getInner(ctx, l.scope)
 	if err != nil {
 		return "", err
@@ -350,6 +385,8 @@ func (l *lazyExecutor) Exec(ctx context.Context, command string, timeout time.Du
 }
 
 func (l *lazyExecutor) ReadFile(ctx context.Context, path string) (string, error) {
+	l.pool.beginOp(l.scope)
+	defer l.pool.endOp(l.scope)
 	ex, err := l.pool.getInner(ctx, l.scope)
 	if err != nil {
 		return "", err
@@ -372,6 +409,8 @@ func (l *lazyExecutor) meter(ctx context.Context, op string, started time.Time) 
 }
 
 func (l *lazyExecutor) WriteFile(ctx context.Context, path, content string) (string, error) {
+	l.pool.beginOp(l.scope)
+	defer l.pool.endOp(l.scope)
 	ex, err := l.pool.getInner(ctx, l.scope)
 	if err != nil {
 		return "", err
@@ -427,6 +466,8 @@ func (p *LifecyclePool) mirrorSandboxWrite(ctx context.Context, sc sandboxScope,
 }
 
 func (l *lazyExecutor) ListDir(ctx context.Context, path string) (string, error) {
+	l.pool.beginOp(l.scope)
+	defer l.pool.endOp(l.scope)
 	ex, err := l.pool.getInner(ctx, l.scope)
 	if err != nil {
 		return "", err

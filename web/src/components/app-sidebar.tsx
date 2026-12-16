@@ -253,16 +253,18 @@ export function AppSidebar(props: React.ComponentProps<typeof Sidebar>) {
               (b.lastMessageAt || b.updatedAt || b.createdAt || 0) -
               (a.lastMessageAt || a.updatedAt || a.createdAt || 0),
           )[0];
+          const createdAt = agent.createdAt ? Date.parse(agent.createdAt) || 0 : 0;
           return {
             id: agent.id,
             name: agent.name || agent.id,
             description: agent.description,
             avatarUrl: agent.avatarUrl,
             preview: latest?.lastMessage || latest?.preview,
+            createdAt,
             // No chat yet → the Agent's creation time, which is when its
             // welcome message first appeared, so the row still shows a time.
             updatedAt: latest?.lastMessageAt || latest?.updatedAt || latest?.createdAt
-              || (agent.createdAt ? Date.parse(agent.createdAt) || undefined : undefined),
+              || (createdAt || undefined),
             sessionId: latest?.id,
             // Any of its chats mid-turn — web, IM or cron (the server marks
             // all of them) — shows the Agent as working in the list.
@@ -272,11 +274,7 @@ export function AppSidebar(props: React.ComponentProps<typeof Sidebar>) {
       )
         .then((items) => {
           if (!aborted) {
-            setConsumerAgents(
-              [...items].sort(
-                (a, b) => (b.updatedAt || 0) - (a.updatedAt || 0),
-              ),
-            );
+            setConsumerAgents(items);
             setConsumerAgentsLoading(false);
             schedule(items.some((item) => item.running));
           }
@@ -289,6 +287,7 @@ export function AppSidebar(props: React.ComponentProps<typeof Sidebar>) {
                 name: agent.name || agent.id,
                 description: agent.description,
                 avatarUrl: agent.avatarUrl,
+                createdAt: agent.createdAt ? Date.parse(agent.createdAt) || 0 : 0,
               })),
             );
             setConsumerAgentsLoading(false);
@@ -331,25 +330,56 @@ export function AppSidebar(props: React.ComponentProps<typeof Sidebar>) {
             ...team,
             name: team.name?.trim() || tr("Group chat", "群聊"),
           }));
-          setConsumerTeams(items.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)));
+          // Preserve existing preview/updatedAt/running while topic metadata
+          // refreshes so rows don't flicker or drop their spinner every poll.
+          setConsumerTeams((prev) => {
+            const byId = new Map(prev.map((item) => [item.id, item]));
+            return items.map((item) => {
+              const existing = byId.get(item.id);
+              return existing
+                ? {
+                    ...item,
+                    preview: existing.preview,
+                    updatedAt: existing.updatedAt,
+                    running: existing.running,
+                  }
+                : item;
+            });
+          });
           // Then fill in each group's latest message for the row preview.
           return Promise.all(items.map((item) =>
             getTeamTopics(item.id)
               .then(({ topics }) => ({
-                ...item,
+                id: item.id,
                 preview: topics[0]?.preview,
                 updatedAt: topics[0]?.updatedAt,
                 running: topics.some((topic) => topic.status === "running"),
+                ok: true as const,
               }))
-              .catch(() => item),
-          )).then((withPreview) => {
+              .catch(() => ({ id: item.id, ok: false as const })),
+          )).then((updates) => {
             if (aborted) return;
-            setConsumerTeams(withPreview);
-            schedule(withPreview.some((item) => "running" in item && item.running));
+            const byId = new Map(updates.map((u) => [u.id, u]));
+            const anyRunning = updates.some((u) => u.ok && u.running);
+            setConsumerTeams((prev) => {
+              const prevById = new Map(prev.map((item) => [item.id, item]));
+              return items.map((item) => {
+                const u = byId.get(item.id);
+                if (u && u.ok) {
+                  return { ...item, preview: u.preview, updatedAt: u.updatedAt, running: u.running };
+                }
+                const existing = prevById.get(item.id);
+                if (existing) {
+                  return { ...item, preview: existing.preview, updatedAt: existing.updatedAt, running: existing.running };
+                }
+                return item;
+              });
+            });
+            schedule(anyRunning);
           });
         })
         .catch(() => {
-          if (!aborted) setConsumerTeams([]);
+          if (!aborted) schedule(false);
         });
     };
     // Same polling as the Agent rows above.

@@ -135,3 +135,49 @@ func TestImageGenWithoutAWorkspaceNeverReturnsImageData(t *testing.T) {
 		t.Fatalf("out = %q", out)
 	}
 }
+
+func TestImageEditAndTurnParamsOverrideModel(t *testing.T) {
+	p := &fakeImageProvider{resp: toolproviders.Response{
+		Model:  "nano-banana-2",
+		Images: []toolproviders.Image{{Data: testPNG, ContentType: "image/png"}},
+	}}
+	files := &ImageFiles{
+		Save: func(_ context.Context, session, project, name string, data []byte, ct string) (string, error) {
+			return name, nil
+		},
+		Load: func(_ context.Context, session, project, path string) (agl.ToolFile, error) {
+			return agl.ToolFile{Name: "shoe.jpg", Bytes: testPNG}, nil
+		},
+	}
+	r := imageGenRegistry(t, p, files)
+	r.SetTurnParams(map[string]any{
+		"capability":   "image",
+		"model":        "nano-banana-2",
+		"aspect_ratio": "16:9",
+		"resolution":   "2k",
+	})
+
+	// image_edit requires images.
+	if _, err := r.Execute(context.Background(), "image_edit", `{"prompt":"remove background"}`); err == nil {
+		t.Fatal("image_edit accepted call without images")
+	}
+
+	out, err := r.Execute(context.Background(), "image_edit", `{"prompt":"remove background, keep only the sneaker","images":["/workspace/shoe.jpg"]}`)
+	if err != nil {
+		t.Fatalf("image_edit: %v", err)
+	}
+	if p.args["model"] != "nano-banana-2" || p.args["aspect"] != "16:9" || p.args["resolution"] != "2k" {
+		t.Fatalf("turn params not forwarded: %+v", p.args)
+	}
+	var res struct {
+		Images     []string `json:"images"`
+		Model      string   `json:"model"`
+		PutInReply string   `json:"putInReply"`
+	}
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("unmarshal result: %v (%q)", err, out)
+	}
+	if res.Model != "nano-banana-2" || len(res.Images) != 1 {
+		t.Fatalf("result = %+v", res)
+	}
+}

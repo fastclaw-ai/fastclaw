@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -15,7 +16,105 @@ import (
 )
 
 type readFileArgs struct {
-	Path string `json:"path"`
+	Path   string `json:"path"`
+	Offset int    `json:"offset,omitempty"` // 1-indexed starting line number
+	Limit  int    `json:"limit,omitempty"`  // max lines to return
+}
+
+const (
+	defaultReadFileMaxLines = 2000
+	defaultReadFileMaxBytes = 50 << 10
+)
+
+// sliceReadFileContent applies Pi-style head pagination (offset/limit) and
+// line/byte caps to a text file so large files never flood the context window.
+// Small files read without explicit offset/limit pass through verbatim for full
+// compatibility with existing callers and tests.
+func sliceReadFileContent(content string, offset, limit int) (string, error) {
+	if offset < 0 {
+		offset = 0
+	}
+	if limit < 0 {
+		limit = 0
+	}
+	lines := strings.Split(content, "\n")
+	totalLines := len(lines)
+
+	// Fast path: full small file with no explicit range requested.
+	if offset == 0 && limit == 0 && totalLines <= defaultReadFileMaxLines && len(content) <= defaultReadFileMaxBytes {
+		return content, nil
+	}
+
+	startLine := 1
+	if offset > 0 {
+		startLine = offset
+	}
+	if startLine > totalLines {
+		return "", fmt.Errorf("offset %d is beyond end of file (%d lines total)", startLine, totalLines)
+	}
+
+	maxLines := defaultReadFileMaxLines
+	if limit > 0 && limit < maxLines {
+		maxLines = limit
+	}
+
+	startIdx := startLine - 1
+	endIdx := startIdx + maxLines
+	if endIdx > totalLines {
+		endIdx = totalLines
+	}
+
+	var b strings.Builder
+	actualEnd := startIdx
+	byteTruncated := false
+	for i := startIdx; i < endIdx; i++ {
+		line := lines[i]
+		addLen := len(line)
+		if i > startIdx {
+			addLen++ // '\n'
+		}
+		if b.Len() > 0 && b.Len()+addLen > defaultReadFileMaxBytes {
+			byteTruncated = true
+			break
+		}
+		if i > startIdx {
+			b.WriteByte('\n')
+		}
+		b.WriteString(line)
+		actualEnd = i + 1
+	}
+
+	// Single oversized line > defaultReadFileMaxBytes: emit a safe UTF-8 head slice.
+	if actualEnd == startIdx && startIdx < endIdx {
+		line := lines[startIdx]
+		cut := defaultReadFileMaxBytes
+		if cut > len(line) {
+			cut = len(line)
+		}
+		for cut > 0 && (line[cut]&0xC0) == 0x80 {
+			cut--
+		}
+		b.WriteString(line[:cut])
+		actualEnd = startIdx + 1
+		byteTruncated = true
+	}
+
+	out := b.String()
+	hasMore := actualEnd < totalLines || byteTruncated
+	if hasMore {
+		nextOffset := actualEnd + 1
+		if nextOffset <= totalLines {
+			out += fmt.Sprintf("\n\n[Showing lines %d-%d of %d (%d bytes total). Use read_file with offset=%d to continue.]",
+				startLine, actualEnd, totalLines, len(content), nextOffset)
+		} else {
+			out += fmt.Sprintf("\n\n[Showing lines %d-%d of %d (line truncated at %d bytes).]",
+				startLine, actualEnd, totalLines, defaultReadFileMaxBytes)
+		}
+	} else if offset > 0 || limit > 0 {
+		out += fmt.Sprintf("\n\n[Showing lines %d-%d of %d (end of file).]",
+			startLine, actualEnd, totalLines)
+	}
+	return out, nil
 }
 
 type writeFileArgs struct {
@@ -193,43 +292,45 @@ func hostHomePath(path string) (string, bool) {
 		return "", false
 	}
 	if path == "~" || strings.HasPrefix(path, "~/") {
-		// Sandbox-only / FastClaw-internal subtrees: skip host expansion
-		// so the read/write falls through to the sandbox executor instead
-		// of trying (and failing) on host disk where the path doesn't
-		// exist. Symmetric to the absolute-path guard below.
-		//   ~/.fastclaw/... — runtime internals (db, workspaces, …)
-		//   ~/.agents/...   — sandbox bind-mount target for npx skills.
-		//                     Host has these at <FASTCLAW_HOME>/users/<uid>/skills/,
-		//                     not under ~. After `ls ~/.agents/skills/<x>/` runs
-		//                     in-sandbox the model naturally calls
-		//                     read_file with the same path; that path only
-		//                     resolves inside the container.
-		if strings.HasPrefix(path, "~/.fastclaw") || strings.HasPrefix(path, "~/.agents") {
+		if path == "~" {
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return "", false
+			}
+			return home, true
+		}
+		// Clean the home-relative tail BEFORE checking reserved subtrees so
+		// `~/Documents/../.fastclaw/fastclaw.db` or `~/Documents/../.agents/...`
+		// cannot slip past the prefix guard.
+		cleanTail := filepath.ToSlash(filepath.Clean(path[2:]))
+		if cleanTail == ".." || strings.HasPrefix(cleanTail, "../") {
+			return "", false
+		}
+		if cleanTail == ".fastclaw" || strings.HasPrefix(cleanTail, ".fastclaw/") ||
+			cleanTail == ".agents" || strings.HasPrefix(cleanTail, ".agents/") {
 			return "", false
 		}
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return "", false
 		}
-		if path == "~" {
-			return home, true
+		full := filepath.Join(home, filepath.FromSlash(cleanTail))
+		if isFastClawInternalPath(full) {
+			return "", false
 		}
-		return filepath.Join(home, path[2:]), true
+		return full, true
 	}
 	if !filepath.IsAbs(path) {
 		return "", false
 	}
-	if strings.HasPrefix(path, "/Users/") || strings.HasPrefix(path, "/home/") {
-		// Refuse FastClaw-internal subpaths even when the chatter
-		// reaches them via the host-home channel. Same guard as
-		// errGlobalSkillsDirWrite, broader scope.
-		if home, err := os.UserHomeDir(); err == nil {
-			fastclawDir := filepath.Join(home, ".fastclaw")
-			if path == fastclawDir || strings.HasPrefix(path, fastclawDir+string(filepath.Separator)) {
-				return "", false
-			}
+	clean := filepath.Clean(path)
+	if strings.HasPrefix(clean, "/Users/") || strings.HasPrefix(clean, "/home/") {
+		// Refuse FastClaw-internal subpaths even when the chatter reaches them
+		// via traversal or a symlink under the host-home channel.
+		if isFastClawInternalPath(clean) {
+			return "", false
 		}
-		return path, true
+		return clean, true
 	}
 	return "", false
 }
@@ -267,6 +368,117 @@ func (r *Registry) skillStoreOwner() string {
 	return r.agentID
 }
 
+// openSkillSubtreeRoot opens an os.Root anchored at `<parentRoot>/skills`
+// while verifying that `skills` itself is not a symbolic link. Because Docker
+// sandboxes bind-mount the per-user skills dir RW at `/root/.agents/skills`,
+// every host-side read/write into it must be confined via os.Root + symlink
+// rejection so an in-sandbox `ln -s /etc /root/.agents/skills/zzr` cannot
+// escape to the host filesystem.
+func openSkillSubtreeRoot(parentRoot string, create bool) (*os.Root, error) {
+	if parentRoot == "" {
+		return nil, fmt.Errorf("no skills root configured")
+	}
+	if create {
+		if err := os.MkdirAll(parentRoot, 0o755); err != nil {
+			return nil, fmt.Errorf("create skills parent: %w", err)
+		}
+	}
+	parent, err := os.OpenRoot(parentRoot)
+	if err != nil {
+		return nil, err
+	}
+	defer parent.Close()
+
+	info, lerr := parent.Lstat("skills")
+	if errors.Is(lerr, os.ErrNotExist) {
+		if !create {
+			return nil, os.ErrNotExist
+		}
+		if mkErr := parent.Mkdir("skills", 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+			return nil, fmt.Errorf("create skills dir: %w", mkErr)
+		}
+		info, lerr = parent.Lstat("skills")
+	}
+	if lerr != nil {
+		return nil, lerr
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, errOutsideSandbox
+	}
+	return parent.OpenRoot("skills")
+}
+
+// skillSubtreeRel strips the leading "skills/" prefix from a skill-relative
+// path and rejects traversal outside the skills directory.
+func skillSubtreeRel(path string) (string, error) {
+	if filepath.IsAbs(path) {
+		return "", errOutsideSandbox
+	}
+	clean := filepath.ToSlash(filepath.Clean(path))
+	if !strings.HasPrefix(clean, "skills/") {
+		return "", errOutsideSandbox
+	}
+	rel := strings.TrimPrefix(clean, "skills/")
+	if rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+		return "", errOutsideSandbox
+	}
+	return filepath.FromSlash(rel), nil
+}
+
+// rejectSymlinksInRoot ensures no existing component along rel inside root is
+// a symbolic link. Paired with os.Root, this blocks both host escapes and
+// unexpected symlink indirection inside RW-mounted directories.
+func rejectSymlinksInRoot(root *os.Root, rel string) error {
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	cur := ""
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		if cur == "" {
+			cur = part
+		} else {
+			cur = cur + "/" + part
+		}
+		info, err := root.Lstat(cur)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return errOutsideSandbox
+		}
+	}
+	return nil
+}
+
+// readSkillFromHost reads a `skills/<name>/<rel>` file from host disk safely
+// inside `<root>/skills` via os.Root, refusing any symlink escape.
+func readSkillFromHost(root, path string) ([]byte, error) {
+	rel, err := skillSubtreeRel(path)
+	if err != nil {
+		return nil, err
+	}
+	skillsRoot, err := openSkillSubtreeRoot(root, false)
+	if err != nil {
+		return nil, err
+	}
+	defer skillsRoot.Close()
+	if err := rejectSymlinksInRoot(skillsRoot, rel); err != nil {
+		return nil, err
+	}
+	data, err := skillsRoot.ReadFile(rel)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) && strings.Contains(err.Error(), "escapes from parent") {
+			return nil, errOutsideSandbox
+		}
+		return nil, err
+	}
+	return data, nil
+}
+
 // writeSkillToHost lands a chat-created `skills/<name>/<rel>` file on
 // host disk and mirrors it to the workspace store so SkillsLoader's
 // local scan and any sibling pod's hydrate both see it. Used by the
@@ -281,14 +493,37 @@ func (r *Registry) writeSkillToHost(ctx context.Context, path, content string) (
 	if root == "" {
 		return "", fmt.Errorf("write_file: no skills root configured for path %q", path)
 	}
-	full := filepath.Join(root, filepath.Clean(path))
+	rel, err := skillSubtreeRel(path)
+	if err != nil {
+		return "", err
+	}
+	full := filepath.Join(root, "skills", rel)
 	if isGlobalSkillsPath(full) {
 		return "", errGlobalSkillsDirWrite
 	}
-	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-		return "", fmt.Errorf("create directory: %w", err)
+	if realFull, rerr := evalPathWithSymlinks(full); rerr == nil && isGlobalSkillsPath(realFull) {
+		return "", errGlobalSkillsDirWrite
 	}
-	if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+	skillsRoot, err := openSkillSubtreeRoot(root, true)
+	if err != nil {
+		return "", err
+	}
+	defer skillsRoot.Close()
+	if err := rejectSymlinksInRoot(skillsRoot, rel); err != nil {
+		return "", err
+	}
+	if parent := filepath.Dir(rel); parent != "." {
+		if err := skillsRoot.MkdirAll(parent, 0o755); err != nil {
+			if strings.Contains(err.Error(), "escapes from parent") {
+				return "", errOutsideSandbox
+			}
+			return "", fmt.Errorf("create directory: %w", err)
+		}
+	}
+	if err := skillsRoot.WriteFile(rel, []byte(content), 0o644); err != nil {
+		if strings.Contains(err.Error(), "escapes from parent") {
+			return "", errOutsideSandbox
+		}
 		return "", fmt.Errorf("write file: %w", err)
 	}
 	// Mirror to the workspace store so a sibling pod (cloud deploy)
@@ -296,8 +531,7 @@ func (r *Registry) writeSkillToHost(ctx context.Context, path, content string) (
 	// pod restart. Best-effort; failures here don't unwrite the file.
 	if r.workspaceStore != nil {
 		if owner := r.skillStoreOwner(); owner != "" {
-			rel := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(path)), "skills/")
-			parts := strings.SplitN(rel, "/", 2)
+			parts := strings.SplitN(filepath.ToSlash(rel), "/", 2)
 			if len(parts) >= 1 && parts[0] != "" {
 				skillName := parts[0]
 				skillsDir := filepath.Join(root, "skills")
@@ -347,12 +581,20 @@ func (r *Registry) rootForPath(path string) string {
 }
 
 func registerFile(r *Registry) {
-	r.Register("read_file", "Read the contents of a file", map[string]interface{}{
+	r.Register("read_file", "Read the contents of a text file. Output is capped at 2000 lines / 50KB; use offset (1-indexed line) and limit to read slices of large files.", map[string]interface{}{
 		"type": "object",
 		"properties": map[string]interface{}{
 			"path": map[string]interface{}{
 				"type":        "string",
 				"description": "File path (relative to your working directory or absolute)",
+			},
+			"offset": map[string]interface{}{
+				"type":        "integer",
+				"description": "Optional 1-indexed line number to start reading from",
+			},
+			"limit": map[string]interface{}{
+				"type":        "integer",
+				"description": "Optional maximum number of lines to return (default 2000)",
 			},
 		},
 		"required": []string{"path"},
@@ -402,8 +644,66 @@ func isGlobalSkillsPath(absPath string) bool {
 	return strings.HasSuffix(clean, globalSkillsDirSuffix) || strings.Contains(clean, globalSkillsDirSuffix+string(filepath.Separator))
 }
 
-// resolvePathSandboxed resolves a path and validates that it stays within
-// sandboxRoot. Returns an error when the resolved path escapes.
+// evalPathWithSymlinks resolves p to a clean absolute path with every existing
+// symlink component expanded — including dangling symlinks whose target does
+// not yet exist (which filepath.EvalSymlinks treats as ErrNotExist).
+func evalPathWithSymlinks(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	return resolveSymlinksDepth(filepath.Clean(abs), 0)
+}
+
+func resolveSymlinksDepth(abs string, depth int) (string, error) {
+	const maxSymlinkDepth = 40
+	if depth > maxSymlinkDepth {
+		return "", fmt.Errorf("too many levels of symbolic links")
+	}
+	vol := filepath.VolumeName(abs)
+	rest := strings.TrimPrefix(abs, vol)
+	isRooted := strings.HasPrefix(rest, string(filepath.Separator))
+	rest = strings.TrimPrefix(rest, string(filepath.Separator))
+
+	cur := vol
+	if isRooted {
+		cur += string(filepath.Separator)
+	}
+	if rest == "" {
+		return cur, nil
+	}
+	parts := strings.Split(rest, string(filepath.Separator))
+	for i, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		next := filepath.Join(cur, part)
+		info, err := os.Lstat(next)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return filepath.Join(append([]string{cur}, parts[i:]...)...), nil
+			}
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			target, err := os.Readlink(next)
+			if err != nil {
+				return "", err
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(cur, target)
+			}
+			remaining := filepath.Join(append([]string{filepath.Clean(target)}, parts[i+1:]...)...)
+			return resolveSymlinksDepth(filepath.Clean(remaining), depth+1)
+		}
+		cur = next
+	}
+	return cur, nil
+}
+
+// resolvePathSandboxed resolves a path and validates that both its lexical
+// path and its symlink-resolved real path stay within sandboxRoot. Returns an
+// error when the resolved path escapes (including via dangling symlinks).
 func resolvePathSandboxed(root, sandboxRoot, path string) (string, error) {
 	full := resolvePath(root, path)
 	if sandboxRoot == "" {
@@ -420,7 +720,18 @@ func resolvePathSandboxed(root, sandboxRoot, path string) (string, error) {
 	if !strings.HasPrefix(absFull, absRoot+string(filepath.Separator)) && absFull != absRoot {
 		return "", errOutsideSandbox
 	}
-	return absFull, nil
+	realRoot, err := evalPathWithSymlinks(absRoot)
+	if err != nil {
+		return "", fmt.Errorf("invalid sandbox root: %w", err)
+	}
+	realFull, err := evalPathWithSymlinks(absFull)
+	if err != nil {
+		return "", fmt.Errorf("invalid path: %w", err)
+	}
+	if !strings.HasPrefix(realFull, realRoot+string(filepath.Separator)) && realFull != realRoot {
+		return "", errOutsideSandbox
+	}
+	return realFull, nil
 }
 
 // effectiveSandboxRoot picks the bound that file ops should enforce for a
@@ -526,7 +837,7 @@ func makeReadFile(r *Registry) ToolFunc {
 			if looksBinary(data) {
 				return binaryRefusal(args.Path, len(data)), nil
 			}
-			return string(data), nil
+			return sliceReadFileContent(string(data), args.Offset, args.Limit)
 		}
 
 		// Identity file reads always go through the durable store first
@@ -539,7 +850,7 @@ func makeReadFile(r *Registry) ToolFunc {
 		if r.systemFileStore != nil && r.agentID != "" && basenameIsSystemFile(args.Path) {
 			name := filepath.Base(filepath.Clean(args.Path))
 			if data, err := r.readSystemFileForUser(ctx, r.systemFileUserID(name), name); err == nil {
-				return string(data), nil
+				return sliceReadFileContent(string(data), args.Offset, args.Limit)
 			}
 			// Store miss: try the agent's systemRoot on disk directly,
 			// bypassing resolvePathSandboxed. systemRoot is the agent
@@ -556,7 +867,7 @@ func makeReadFile(r *Registry) ToolFunc {
 			// they have none yet (the disk copy is someone else's).
 			if r.systemRoot != "" && !isPerUserSystemFile(name) {
 				if data, err := os.ReadFile(filepath.Join(r.systemRoot, name)); err == nil {
-					return string(data), nil
+					return sliceReadFileContent(string(data), args.Offset, args.Limit)
 				}
 			}
 			return "", nil
@@ -584,7 +895,7 @@ func makeReadFile(r *Registry) ToolFunc {
 		if looksBinary(data) {
 			return binaryRefusal(args.Path, len(data)), nil
 		}
-		return string(data), nil
+		return sliceReadFileContent(string(data), args.Offset, args.Limit)
 	}
 }
 
@@ -933,12 +1244,20 @@ func (r *Registry) mirrorCodingWriteToSandbox(ctx context.Context, path, content
 }
 
 func registerSandboxedFile(r *Registry, ex sandbox.Executor) {
-	r.Register("read_file", "Read the contents of a file", map[string]interface{}{
+	r.Register("read_file", "Read the contents of a text file. Output is capped at 2000 lines / 50KB; use offset (1-indexed line) and limit to read slices of large files.", map[string]interface{}{
 		"type": "object",
 		"properties": map[string]interface{}{
 			"path": map[string]interface{}{
 				"type":        "string",
 				"description": "File path (identity file, workspace-relative, or absolute inside the sandbox)",
+			},
+			"offset": map[string]interface{}{
+				"type":        "integer",
+				"description": "Optional 1-indexed line number to start reading from",
+			},
+			"limit": map[string]interface{}{
+				"type":        "integer",
+				"description": "Optional maximum number of lines to return (default 2000)",
 			},
 		},
 		"required": []string{"path"},
@@ -968,9 +1287,22 @@ func registerSandboxedFile(r *Registry, ex sandbox.Executor) {
 		if r.systemFileStore != nil && r.agentID != "" && basenameIsSystemFile(args.Path) {
 			name := filepath.Base(filepath.Clean(args.Path))
 			if data, err := r.readSystemFileForUser(ctx, r.systemFileUserID(name), name); err == nil {
-				return string(data), nil
+				return sliceReadFileContent(string(data), args.Offset, args.Limit)
 			}
 			return "", nil // miss → treat as unset (fresh agent)
+		}
+		sliceSandbox := func(out string, err error) (string, error) {
+			if err != nil {
+				return MetaSandboxPrefix + out, err
+			}
+			if looksBinary([]byte(out)) {
+				return binaryRefusal(args.Path, len(out)), nil
+			}
+			sliced, sliceErr := sliceReadFileContent(out, args.Offset, args.Limit)
+			if sliceErr != nil {
+				return "", sliceErr
+			}
+			return MetaSandboxPrefix + sliced, nil
 		}
 		switch r.routeFor(args.Path, OpRead) {
 		case RouteWorkspaceStore:
@@ -982,32 +1314,27 @@ func registerSandboxedFile(r *Registry, ex sandbox.Executor) {
 					if looksBinary(data) {
 						return binaryRefusal(args.Path, len(data)), nil
 					}
-					return string(data), nil
+					return sliceReadFileContent(string(data), args.Offset, args.Limit)
 				}
 			}
 			// Fall through to sandbox on store miss so a freshly-written
 			// file the agent put inside the sandbox (mid-turn, not yet
 			// mirrored to store) is still readable.
-			out, err := ex.ReadFile(ctx, args.Path)
-			if err == nil && looksBinary([]byte(out)) {
-				return binaryRefusal(args.Path, len(out)), nil
-			}
-			return MetaSandboxPrefix + out, err
+			return sliceSandbox(ex.ReadFile(ctx, args.Path))
 		case RouteSkillStore:
-			full := filepath.Join(r.skillRoot(), filepath.Clean(args.Path))
-			if data, err := os.ReadFile(full); err == nil {
+			data, err := readSkillFromHost(r.skillRoot(), args.Path)
+			if err == nil {
 				if looksBinary(data) {
 					return binaryRefusal(args.Path, len(data)), nil
 				}
-				return string(data), nil
+				return sliceReadFileContent(string(data), args.Offset, args.Limit)
 			}
-			// Fall through to sandbox so pre-mounted skills under
+			if errors.Is(err, errOutsideSandbox) {
+				return "", err
+			}
+			// Fall through to sandbox on miss so pre-mounted skills under
 			// /skills/<name>/ inside the container are still reachable.
-			out, err := ex.ReadFile(ctx, args.Path)
-			if err == nil && looksBinary([]byte(out)) {
-				return binaryRefusal(args.Path, len(out)), nil
-			}
-			return MetaSandboxPrefix + out, err
+			return sliceSandbox(ex.ReadFile(ctx, args.Path))
 		case RouteHostFS:
 			full, ok := hostHomePath(args.Path)
 			if !ok {
@@ -1020,15 +1347,11 @@ func registerSandboxedFile(r *Registry, ex sandbox.Executor) {
 			if looksBinary(data) {
 				return binaryRefusal(args.Path, len(data)), nil
 			}
-			return string(data), nil
+			return sliceReadFileContent(string(data), args.Offset, args.Limit)
 		case RouteRefuseSuggestSandbox:
 			return "", fmt.Errorf("%s", errSandboxRequiredMessage)
 		default: // RouteSandbox (and RouteSystemStore handled above out-of-band)
-			out, err := ex.ReadFile(ctx, args.Path)
-			if err == nil && looksBinary([]byte(out)) {
-				return binaryRefusal(args.Path, len(out)), nil
-			}
-			return MetaSandboxPrefix + out, err
+			return sliceSandbox(ex.ReadFile(ctx, args.Path))
 		}
 	})
 

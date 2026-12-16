@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
@@ -107,18 +108,33 @@ type mySkillView struct {
 }
 
 func readMySkills(dir, source string) []mySkillView {
+	dirRoot, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil
+	}
+	defer dirRoot.Close()
+
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil
 	}
 	var out []mySkillView
 	for _, e := range entries {
-		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+		if !e.IsDir() || e.Type()&os.ModeSymlink != 0 || strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
-		root := filepath.Join(dir, e.Name())
-		data, err := os.ReadFile(filepath.Join(root, "SKILL.md"))
+		skillRoot, err := dirRoot.OpenRoot(e.Name())
 		if err != nil {
+			continue
+		}
+		mdInfo, lerr := skillRoot.Lstat("SKILL.md")
+		if lerr != nil || mdInfo.Mode()&os.ModeSymlink != 0 || !mdInfo.Mode().IsRegular() {
+			skillRoot.Close()
+			continue
+		}
+		data, err := skillRoot.ReadFile("SKILL.md")
+		if err != nil {
+			skillRoot.Close()
 			continue
 		}
 		v := mySkillView{Name: e.Name(), Source: source}
@@ -126,8 +142,8 @@ func readMySkills(dir, source string) []mySkillView {
 			v.Description = fm.Description
 		}
 		var latest time.Time
-		_ = filepath.WalkDir(root, func(_ string, d os.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
+		_ = fs.WalkDir(skillRoot.FS(), ".", func(_ string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || d.Type()&fs.ModeSymlink != 0 || !d.Type().IsRegular() {
 				return nil
 			}
 			if info, err := d.Info(); err == nil {
@@ -139,6 +155,7 @@ func readMySkills(dir, source string) []mySkillView {
 			}
 			return nil
 		})
+		skillRoot.Close()
 		v.UpdatedAt = latest.UnixMilli()
 		out = append(out, v)
 	}

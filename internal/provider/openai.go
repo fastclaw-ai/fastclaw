@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 )
@@ -110,7 +111,7 @@ func toAPIMessages(msgs []Message, model string) []json.RawMessage {
 // toAPIMessagesEcho is toAPIMessages with the reasoning_content echo
 // decided by the caller.
 func toAPIMessagesEcho(msgs []Message, echoReasoning bool) []json.RawMessage {
-	msgs = withoutRolelessMessages(msgs)
+	msgs = TransformMessages(msgs)
 	orphanAssistant, orphanTool := findOrphanToolCalls(msgs)
 	out := make([]json.RawMessage, 0, len(msgs))
 	for i, m := range msgs {
@@ -120,10 +121,11 @@ func toAPIMessagesEcho(msgs []Message, echoReasoning bool) []json.RawMessage {
 
 		// For assistant messages with cached raw JSON, use it directly
 		// to guarantee prompt cache hits (byte-identical prefix) —
-		// unless the cached message has orphan tool_calls, in which
-		// case rebuild it without them.
+		// unless the cached message has orphan tool_calls, is not an
+		// OpenAI message (e.g. an Anthropic thinking block stored in
+		// RawAssistant), or omits any tool_calls present on m.
 		if m.Role == "assistant" && len(m.RawAssistant) > 0 && !orphanAssistant[i] {
-			if raw := replayAssistant(m.RawAssistant); raw != nil {
+			if raw := replayAssistant(m); raw != nil {
 				if echoReasoning {
 					raw = withReasoningContent(raw)
 				}
@@ -140,8 +142,8 @@ func toAPIMessagesEcho(msgs []Message, echoReasoning bool) []json.RawMessage {
 		if m.Role == "assistant" && m.Thinking != "" {
 			am.ReasoningContent = m.Thinking
 		}
-		if !orphanAssistant[i] {
-			am.ToolCalls = m.ToolCalls
+		if m.Role == "assistant" && !orphanAssistant[i] {
+			am.ToolCalls = normalizeOpenAIToolCalls(assistantToolCalls(m))
 		}
 		if len(m.ContentParts) > 0 {
 			am.Content, _ = json.Marshal(m.ContentParts)
@@ -175,19 +177,82 @@ func withoutRolelessMessages(msgs []Message) []Message {
 	return msgs
 }
 
-// The stored message identifies this as an assistant turn. Preserve its raw
-// fields, including any legacy tool calls stored only in the cached payload.
-func replayAssistant(raw json.RawMessage) json.RawMessage {
+// replayAssistant returns a wire-safe OpenAI assistant message built from
+// m.RawAssistant, or nil if the caller should rebuild from m's structured
+// fields instead.
+//
+// Two cases must fall back to rebuilding from m:
+//  1. Non-OpenAI payloads stored in RawAssistant — notably Anthropic's
+//     thinking block `{"type":"thinking","thinking":...,"signature":...}`
+//     persisted by AnthropicProvider / streamChatToResponse. Stamping
+//     `"role":"assistant"` onto it drops m.Content and m.ToolCalls, which
+//     leaves the following role:"tool" messages without matching tool_use
+//     blocks when the session runs on an OpenAI-compatible relay in front
+//     of Claude.
+//  2. Cached payloads whose tool_calls omit any ID in m.ToolCalls or have
+//     empty type/arguments that relays reject or skip when translating to
+//     Anthropic tool_use blocks.
+func replayAssistant(m Message) json.RawMessage {
 	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+	if err := json.Unmarshal(m.RawAssistant, &obj); err != nil || obj == nil {
 		return nil
 	}
+	if _, hasType := obj["type"]; hasType {
+		return nil
+	}
+	var rawCalls []ToolCall
+	if rawTC, ok := obj["tool_calls"]; ok && len(rawTC) > 0 && string(rawTC) != "null" {
+		if err := json.Unmarshal(rawTC, &rawCalls); err != nil {
+			return nil
+		}
+		for _, tc := range rawCalls {
+			if tc.Type == "" || strings.TrimSpace(tc.Function.Arguments) == "" {
+				return nil
+			}
+		}
+	}
+	if len(m.ToolCalls) > 0 {
+		if len(rawCalls) != len(m.ToolCalls) {
+			return nil
+		}
+		have := make(map[string]bool, len(rawCalls))
+		for _, tc := range rawCalls {
+			if tc.ID != "" {
+				have[tc.ID] = true
+			}
+		}
+		for _, want := range m.ToolCalls {
+			if want.ID != "" && !have[want.ID] {
+				return nil
+			}
+		}
+	}
 	if string(obj["role"]) == `"assistant"` {
-		return raw
+		return m.RawAssistant
 	}
 	obj["role"] = json.RawMessage(`"assistant"`)
 	repaired, _ := json.Marshal(obj)
 	return repaired
+}
+
+// normalizeOpenAIToolCalls ensures replayed tool calls always carry a valid
+// type ("function") and JSON object arguments ("{}") so OpenAI-to-Anthropic
+// relays never skip or reject a tool_use block while keeping its tool_result.
+func normalizeOpenAIToolCalls(tcs []ToolCall) []ToolCall {
+	if len(tcs) == 0 {
+		return nil
+	}
+	out := make([]ToolCall, len(tcs))
+	for i, tc := range tcs {
+		if tc.Type == "" {
+			tc.Type = "function"
+		}
+		if strings.TrimSpace(tc.Function.Arguments) == "" {
+			tc.Function.Arguments = "{}"
+		}
+		out[i] = tc
+	}
+	return out
 }
 
 // needsReasoningEcho reports whether the upstream is (likely) a thinking-
@@ -320,31 +385,37 @@ func isStoppedPad(m Message) bool {
 	return strings.HasPrefix(m.Content, "(stopped — ")
 }
 
-// assistantToolCallIDs extracts tool_call IDs from a stored assistant
-// Message, checking both the parsed ToolCalls field and tool_calls
-// embedded in the raw JSON (older sessions that streamed the message
-// only carry the IDs inside RawAssistant).
-func assistantToolCallIDs(m Message) []string {
+// assistantToolCalls extracts tool calls from a stored assistant Message,
+// checking both the parsed ToolCalls field and tool_calls embedded in the
+// raw JSON (older sessions that streamed the message only carry them inside
+// RawAssistant). Shared by findOrphanToolCalls, toAPIMessagesEcho, and
+// toAnthropicMessages so orphan detection and wire emission always agree.
+func assistantToolCalls(m Message) []ToolCall {
 	if len(m.ToolCalls) > 0 {
-		ids := make([]string, 0, len(m.ToolCalls))
-		for _, tc := range m.ToolCalls {
-			ids = append(ids, tc.ID)
-		}
-		return ids
+		return m.ToolCalls
 	}
 	if len(m.RawAssistant) == 0 {
 		return nil
 	}
 	var raw struct {
-		ToolCalls []struct {
-			ID string `json:"id"`
-		} `json:"tool_calls"`
+		ToolCalls []ToolCall `json:"tool_calls"`
 	}
 	if err := json.Unmarshal(m.RawAssistant, &raw); err != nil || len(raw.ToolCalls) == 0 {
 		return nil
 	}
-	ids := make([]string, 0, len(raw.ToolCalls))
-	for _, tc := range raw.ToolCalls {
+	return raw.ToolCalls
+}
+
+// assistantToolCallIDs extracts tool_call IDs from a stored assistant
+// Message, checking both the parsed ToolCalls field and tool_calls
+// embedded in the raw JSON.
+func assistantToolCallIDs(m Message) []string {
+	tcs := assistantToolCalls(m)
+	if len(tcs) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(tcs))
+	for _, tc := range tcs {
 		ids = append(ids, tc.ID)
 	}
 	return ids
@@ -456,23 +527,51 @@ func (p *OpenAIProvider) ChatStream(ctx context.Context, messages []Message, too
 	reader := NewStreamReader(ch)
 
 	go func() {
-		defer resp.Body.Close()
+		body := wrapStreamIdleTimeout(resp.Body)
+		defer body.Close()
 		defer close(ch)
 
-		scanner := bufio.NewScanner(resp.Body)
+		scanner := bufio.NewScanner(body)
 		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 
 		toolCalls := make(map[int]*ToolCall)
 		var contentBuilder, reasoningBuilder strings.Builder
 		var usage Usage
 		truncated := false
+		sawFinishReason := false
+
+		emitDone := func() {
+			tcs := orderedToolCalls(toolCalls)
+			reasoning := reasoningBuilder.String()
+			rawMsg := apiMessage{
+				Role:             "assistant",
+				ToolCalls:        tcs,
+				ReasoningContent: reasoning,
+			}
+			rawMsg.Content, _ = json.Marshal(contentBuilder.String())
+			raw, _ := json.Marshal(rawMsg)
+			select {
+			case ch <- StreamChunk{
+				ToolCalls:    tcs,
+				Done:         true,
+				Thinking:     reasoning,
+				Usage:        usage,
+				RawAssistant: raw,
+				Truncated:    truncated,
+			}:
+			case <-ctx.Done():
+			}
+		}
 
 		for scanner.Scan() {
 			line := scanner.Text()
-			if !strings.HasPrefix(line, "data: ") {
+			if !strings.HasPrefix(line, "data:") {
 				continue
 			}
-			data := strings.TrimPrefix(line, "data: ")
+			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if data == "" {
+				continue
+			}
 			if data == "[DONE]" {
 				// Send final chunk with accumulated tool calls and a
 				// fully-formed RawAssistant. DeepSeek thinking mode
@@ -490,31 +589,7 @@ func (p *OpenAIProvider) ChatStream(ctx context.Context, messages []Message, too
 				// tool_calls) followed by tool replies, and OpenAI
 				// 400s with "Messages with role 'tool' must be a
 				// response to a preceding message with 'tool_calls'".
-				var tcs []ToolCall
-				for i := 0; i < len(toolCalls); i++ {
-					if tc, ok := toolCalls[i]; ok {
-						tcs = append(tcs, *tc)
-					}
-				}
-				reasoning := reasoningBuilder.String()
-				rawMsg := apiMessage{
-					Role:             "assistant",
-					ToolCalls:        tcs,
-					ReasoningContent: reasoning,
-				}
-				rawMsg.Content, _ = json.Marshal(contentBuilder.String())
-				raw, _ := json.Marshal(rawMsg)
-				select {
-				case ch <- StreamChunk{
-					ToolCalls:    tcs,
-					Done:         true,
-					Thinking:     reasoning,
-					Usage:        usage,
-					RawAssistant: raw,
-					Truncated:    truncated,
-				}:
-				case <-ctx.Done():
-				}
+				emitDone()
 				return
 			}
 
@@ -535,8 +610,11 @@ func (p *OpenAIProvider) ChatStream(ctx context.Context, messages []Message, too
 				continue
 			}
 
-			if chunk.Choices[0].FinishReason == "length" {
-				truncated = true
+			if chunk.Choices[0].FinishReason != "" {
+				sawFinishReason = true
+				if chunk.Choices[0].FinishReason == "length" {
+					truncated = true
+				}
 			}
 			delta := chunk.Choices[0].Delta
 
@@ -583,6 +661,13 @@ func (p *OpenAIProvider) ChatStream(ctx context.Context, messages []Message, too
 
 		if err := scanner.Err(); err != nil {
 			reader.SetErr(fmt.Errorf("read stream: %w", err))
+		} else if sawFinishReason {
+			// Some OpenAI-compatible gateways close cleanly after sending
+			// finish_reason without emitting a trailing `data: [DONE]`.
+			// Flush the accumulated Done chunk so tool_calls aren't dropped.
+			emitDone()
+		} else if ctx.Err() == nil {
+			reader.SetErr(fmt.Errorf("read stream: ended before completion: %w", io.ErrUnexpectedEOF))
 		}
 	}()
 
@@ -748,11 +833,7 @@ func (p *OpenAIProvider) parseSSE(reader io.Reader) (*Response, error) {
 		Usage:     usage,
 		Truncated: truncated,
 	}
-	for i := 0; i < len(toolCalls); i++ {
-		if tc, ok := toolCalls[i]; ok {
-			result.ToolCalls = append(result.ToolCalls, *tc)
-		}
-	}
+	result.ToolCalls = orderedToolCalls(toolCalls)
 
 	// Same leaked-XML recovery the Anthropic provider does — DeepSeek-flash
 	// served via api.deepseek.com (openai-chat compat, not the anthropic
@@ -803,6 +884,33 @@ func openaiUsageToProvider(u *sseUsage) Usage {
 		if out.InputTokens < 0 {
 			out.InputTokens = 0
 		}
+	}
+	return out
+}
+
+// orderedToolCalls returns streamed tool calls sorted by their delta
+// index. The index is not guaranteed to start at 0 or be contiguous:
+// OpenAI-compatible relays in front of Claude reuse the Anthropic
+// content-block index, so after a thinking block the first tool call
+// arrives as index 1. Walking 0..len-1 dropped the last call — and a
+// lone call entirely, which surfaced as "model returned an empty
+// response".
+func orderedToolCalls(m map[int]*ToolCall) []ToolCall {
+	if len(m) == 0 {
+		return nil
+	}
+	keys := make([]int, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Ints(keys)
+	out := make([]ToolCall, 0, len(keys))
+	for _, k := range keys {
+		tc := *m[k]
+		if tc.Type == "" {
+			tc.Type = "function"
+		}
+		out = append(out, tc)
 	}
 	return out
 }

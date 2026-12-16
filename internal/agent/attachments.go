@@ -250,6 +250,13 @@ func extFromMIME(ct string) string {
 		return ".heic"
 	case "image/svg+xml":
 		return ".svg"
+	// Videos
+	case "video/mp4":
+		return ".mp4"
+	case "video/webm":
+		return ".webm"
+	case "video/quicktime":
+		return ".mov"
 	// Documents — landing as the real extension matters even for models
 	// that can't natively read the bytes, because the LLM picks its
 	// tool based on the extension. `.bin` makes it reach for
@@ -373,6 +380,12 @@ func contentTypeFromExt(ext string) string {
 		return "image/heic"
 	case ".svg":
 		return "image/svg+xml"
+	case ".mp4":
+		return "video/mp4"
+	case ".webm":
+		return "video/webm"
+	case ".mov":
+		return "video/quicktime"
 	case ".pdf":
 		return "application/pdf"
 	case ".txt":
@@ -391,6 +404,62 @@ func contentTypeFromExt(ext string) string {
 		return "application/zip"
 	}
 	return ""
+}
+
+// writeSessionFileBytes saves raw generated media bytes (images, videos) into
+// the session workspace (host dir, durable store, and any live sandbox)
+// without a base64 data-URL round-trip or the 25 MB attachment cap.
+func (a *Agent) writeSessionFileBytes(ctx context.Context, sessionID, projectID, rawName string, data []byte, contentType string) (string, error) {
+	if len(data) == 0 {
+		return "", fmt.Errorf("empty file")
+	}
+	ext := extFromMIME(contentType)
+	if ext == "" {
+		ext = path.Ext(rawName)
+	}
+	if ext == "" {
+		ext = ".bin"
+	}
+	token := strconv.FormatInt(time.Now().UnixMilli(), 36)
+	if len(token) > 5 {
+		token = token[len(token)-5:]
+	}
+	name := buildAttachmentName(rawName, token, 0, ext, map[string]struct{}{})
+	ct := contentType
+	if ct == "" {
+		ct = contentTypeFromExt(ext)
+	}
+	var wrote bool
+	if a.workspacePath != "" {
+		full := filepath.Join(a.workspacePath, name)
+		if mkErr := os.MkdirAll(a.workspacePath, 0o755); mkErr == nil {
+			if wErr := os.WriteFile(full, data, 0o644); wErr != nil {
+				slog.Warn("generated file host write failed", "agent", a.name, "session", sessionID, "path", full, "error", wErr)
+			} else {
+				wrote = true
+			}
+		}
+	}
+	if a.workspaceStore != nil {
+		if pErr := a.workspaceStore.Put(ctx, a.agentID, projectID, sessionID, name, strings.NewReader(string(data)), int64(len(data)), ct); pErr != nil {
+			slog.Warn("generated file store put failed", "agent", a.name, "session", sessionID, "path", name, "error", pErr)
+		} else {
+			wrote = true
+		}
+	}
+	if a.sandboxPool != nil && a.attachmentNeedsSandboxWrite(projectID, sessionID) {
+		if ex, gErr := a.sandboxPool.Get(ctx, a.name, projectID, sessionID); gErr == nil && ex != nil {
+			if _, wErr := ex.WriteFile(ctx, "/workspace/"+name, string(data)); wErr != nil {
+				slog.Warn("generated file sandbox write failed", "agent", a.name, "session", sessionID, "path", name, "error", wErr)
+			} else {
+				wrote = true
+			}
+		}
+	}
+	if !wrote {
+		return "", fmt.Errorf("workspace write failed")
+	}
+	return name, nil
 }
 
 // attachmentNeedsSandboxWrite reports whether WriteSessionAttachments

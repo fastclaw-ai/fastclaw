@@ -227,3 +227,54 @@ func TestMessageAgentRoster(t *testing.T) {
 		t.Fatalf("foreign caller's roster = %v", got)
 	}
 }
+
+// An app_user's private agent runs in the app_user's space and must inherit
+// the paying product account's user-scope providers and default model so it
+// can answer turns without duplicating provider credentials per end user.
+func TestPrivateAgentInheritsAccountProvidersAndDefaults(t *testing.T) {
+	st := privateAgentFixture(t)
+	ctx := context.Background()
+	if err := st.SaveConfig(ctx, &store.ConfigRecord{
+		ID:     "prov_grouter",
+		Kind:   store.KindProvider,
+		UserID: "app",
+		Name:   "grouter",
+		Data: map[string]any{
+			"apiKey":  "sk-test-grouter",
+			"apiBase": "https://api.grouter.ai/v1",
+			"apiType": "openai-chat",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveConfig(ctx, &store.ConfigRecord{
+		ID:     "cfg_defaults_app",
+		Kind:   store.KindSetting,
+		UserID: "app",
+		Name:   NSAgentDefaults,
+		Data: map[string]any{
+			"model": "grouter/deepseek-flash",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mb := bus.New()
+	alice, err := loadUserSpace(ctx, "u_alice", mb, st, nil, nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := alice.Config.Providers["grouter"]; !ok {
+		t.Fatalf("app_user space did not inherit parent account provider: %+v", alice.Config.Providers)
+	}
+	ag := alice.Agents.AgentByID("agt_a1")
+	if ag == nil {
+		t.Fatal("expected alice's private agent agt_a1 to be loaded")
+	}
+	if ag.Model() != "grouter/deepseek-flash" {
+		t.Fatalf("private agent model = %q, want %q", ag.Model(), "grouter/deepseek-flash")
+	}
+	if _, ok := ag.ResolveTurnModel("grouter/claude-opus-5-5"); !ok {
+		t.Fatal("private agent ResolveTurnModel rejected a model from inherited parent account provider")
+	}
+}

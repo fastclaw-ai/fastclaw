@@ -1520,24 +1520,31 @@ func (s *Server) handleAgentFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	root := filepath.Join(home, "workspaces", id)
-	abs := filepath.Join(root, filepath.Clean("/"+rel))
-	if !strings.HasPrefix(abs, root+string(os.PathSeparator)) && abs != root {
+	f, info, err := openWorkspaceFileNoSymlink(root, rel)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if legacy := legacyRootFallback(rel); legacy != "" {
+				f, info, err = openWorkspaceFileNoSymlink(root, legacy)
+			}
+		}
+	}
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			jsonResponse(w, http.StatusNotFound, map[string]any{"error": "file not found"})
+			return
+		}
 		jsonResponse(w, http.StatusForbidden, map[string]any{"error": "path escape"})
 		return
 	}
-	if _, err := os.Stat(abs); err != nil {
-		if legacy := legacyRootFallback(rel); legacy != "" {
-			abs = filepath.Join(root, legacy)
-		}
-	}
-	// ServeFile sets Content-Type from the mime database itself; we just
-	// add the CSP sandbox for HTML on top — same rationale as in
-	// setFileResponseHeaders above.
+	defer f.Close()
+	// ServeContent sets Content-Type from the filename/content itself without
+	// ever touching a host path outside os.Root; we add the CSP sandbox for
+	// HTML on top — same rationale as in setFileResponseHeaders above.
 	if ext := strings.ToLower(filepath.Ext(rel)); ext == ".html" || ext == ".htm" {
 		w.Header().Set("Content-Security-Policy", "sandbox allow-scripts")
 	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	http.ServeFile(w, r, abs)
+	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
 }
 
 func (s *Server) serveFileFromWorkspaceStore(w http.ResponseWriter, r *http.Request, agentID, path string) {

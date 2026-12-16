@@ -598,6 +598,8 @@ func providerPreset(name string) providerDefaults {
 		return providerDefaults{"https://openrouter.ai/api/v1", "openai-chat", "bearer-token", "OPENROUTER_API_KEY"}
 	case "ollama":
 		return providerDefaults{"http://localhost:11434/v1", "openai-chat", "bearer-token", ""}
+	case "grouter":
+		return providerDefaults{"https://api.grouter.ai/v1", "openai-chat", "bearer-token", "GROUTER_API_KEY"}
 	case "groq":
 		return providerDefaults{"https://api.groq.com/openai/v1", "openai-chat", "bearer-token", "GROQ_API_KEY"}
 	case "deepseek":

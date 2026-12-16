@@ -68,7 +68,11 @@ func (a *Agent) mountConnectors(ctx context.Context, msg bus.InboundMessage, cha
 	if err != nil || len(platforms) == 0 {
 		return ""
 	}
-	tools.RegisterConnectors(a.registry, svc, chatterUID, connectors.ChatRef{AgentID: a.name, SessionID: sessionKey}, platforms, links, a.connectorApprovals(ctx, chatterUID))
+	chatRef := connectors.ChatRef{}
+	if msg.Channel == "web" {
+		chatRef = connectors.ChatRef{AgentID: a.name, SessionID: sessionKey}
+	}
+	tools.RegisterConnectors(a.registry, svc, chatterUID, chatRef, platforms, links, a.connectorApprovals(ctx, chatterUID))
 	return connectorAccountsNote(cctx, svc, chatterUID, platforms)
 }
 
@@ -112,10 +116,11 @@ func (a *Agent) connectorApprovals(ctx context.Context, chatterUID string) *tool
 }
 
 // endUserTurnMayUseConnectors: an end user's own direct turn on one of
-// their agents. The channel is the product's (web, or its backend over the
-// API relaying the person's IM chat); never a group.
+// the app's agents or their own private agent (owner: "end_user"). The
+// channel is the product's (web, or its backend over the API relaying the
+// person's web or IM chat); never a group.
 func (a *Agent) endUserTurnMayUseConnectors(ctx context.Context, msg bus.InboundMessage, chatterUID string) bool {
-	if a.endUserConnectors == nil || msg.PeerKind != "dm" || chatterUID == a.trustOwnerID() {
+	if a.endUserConnectors == nil || msg.PeerKind != "dm" {
 		return false
 	}
 	if msg.Channel != "web" && msg.Channel != "api" {

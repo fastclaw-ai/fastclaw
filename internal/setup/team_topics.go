@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fastclaw-ai/fastclaw/internal/agc"
 	"github.com/fastclaw-ai/fastclaw/internal/store"
 )
 
@@ -36,6 +37,7 @@ type teamTopicRecord struct {
 	TeamID   string               `json:"teamId"`
 	Snapshot teamRunSnapshot      `json:"snapshot"`
 	Private  []teamPrivateMessage `json:"private,omitempty"`
+	AGCState *agc.RoomState       `json:"agcState,omitempty"`
 	Deleted  bool                 `json:"deleted,omitempty"`
 }
 
@@ -48,7 +50,7 @@ func (s *Server) saveTeamTopic(uid, team string, run *teamRun) error {
 		return nil
 	}
 	run.mu.Lock()
-	record := teamTopicRecord{TeamID: team, Snapshot: run.snapshot, Private: run.private}
+	record := teamTopicRecord{TeamID: team, Snapshot: run.snapshot, Private: run.private, AGCState: run.agcState}
 	b, err := json.Marshal(record)
 	run.mu.Unlock()
 	if err != nil {
@@ -93,7 +95,7 @@ func (s *Server) loadTeamTopic(ctx context.Context, uid, team, session string) (
 		data.Snapshot.PhaseDetail = &teamPhase{Kind: "restarted"}
 		data.Snapshot.ActiveAgents = []string{}
 	}
-	return &teamRun{finished: true, snapshot: data.Snapshot, private: data.Private, open: map[string]int{}, cancel: func() {}}, nil
+	return &teamRun{finished: true, snapshot: data.Snapshot, private: data.Private, agcState: data.AGCState, open: map[string]int{}, cancel: func() {}}, nil
 }
 func (s *Server) legacyTeamHistory(members []resolvedTeamMember) []teamRunMessage {
 	var result []teamRunMessage

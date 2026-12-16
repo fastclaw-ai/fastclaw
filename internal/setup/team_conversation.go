@@ -9,41 +9,34 @@ import (
 	"sync"
 	"time"
 
+	"github.com/fastclaw-ai/fastclaw/internal/agc"
 	"github.com/fastclaw-ai/fastclaw/internal/agent"
 )
 
-const teamMaxTurns = 24
-const teamDecisionTimeout = 30 * time.Second
-const teamInactivityTimeout = 90 * time.Second
+const (
+	teamMaxTurns          = agc.DefaultMaxSteps
+	teamInactivityTimeout = 90 * time.Second
+)
 
-type teamDecision struct {
-	Mode       string   `json:"mode"`
-	MemberIDs  []string `json:"memberIds"`
-	TriggerIDs []string `json:"triggerMessageIds"`
-}
-type teamTurn struct {
-	MemberID   string   `json:"memberId"`
-	Round      int      `json:"round"`
-	TriggerIDs []string `json:"triggerMessageIds"`
-	MessageIDs []string `json:"messageIds"`
-}
-type teamCoordinator interface {
-	DecideGroup(context.Context, string, string) (string, error)
-}
 type teamPrivateDeliverer interface {
 	DeliverPrivate(ctx context.Context, sessionID, userID string, source map[string]any, content string)
 }
+
 type teamPending struct {
 	id       string
 	triggers []string
 }
+
 type teamOutcome struct {
-	member   resolvedTeamMember
-	messages []teamRunMessage
-	private  []teamPrivateMessage
-	failed   bool
-	round    int
-	triggers []string
+	member       resolvedTeamMember
+	target       agc.RouteTarget
+	prevSeen     int
+	messages     []teamRunMessage
+	private      []teamPrivateMessage
+	publicForAGC string
+	failed       bool
+	errMsg       string
+	round        int
 }
 
 func (run *teamRun) notice(text string) {
@@ -65,7 +58,9 @@ func (run *teamRun) phase(text string, detail teamPhase) {
 	run.snapshot.Phase = text // compatibility with older clients
 	run.snapshot.PhaseDetail = &detail
 }
+
 func teamJSON(value any) string { b, _ := json.Marshal(value); return string(b) }
+
 func teamProfiles(members []resolvedTeamMember) []map[string]string {
 	var profiles []map[string]string
 	for _, m := range members {
@@ -125,252 +120,7 @@ func teamSharedMessages(messages []teamRunMessage, triggers []string) []teamRunM
 	}
 	return result
 }
-func validateTeamDecision(raw string, members []resolvedTeamMember, messages []teamRunMessage, private []teamPrivateMessage) (teamDecision, error) {
-	raw = strings.TrimSpace(raw)
-	if strings.HasPrefix(raw, "```") {
-		parts := strings.SplitN(raw, "\n", 2)
-		if len(parts) == 2 {
-			raw = strings.TrimSuffix(strings.TrimSpace(parts[1]), "```")
-		}
-	}
-	var d teamDecision
-	if err := json.Unmarshal([]byte(raw), &d); err != nil {
-		return d, fmt.Errorf("invalid coordination JSON: %w", err)
-	}
-	if d.Mode == "none" {
-		if len(d.MemberIDs)+len(d.TriggerIDs) != 0 {
-			return d, fmt.Errorf("invalid empty coordination")
-		}
-		return d, nil
-	}
-	if d.Mode != "single" && d.Mode != "parallel" && d.Mode != "sequential" {
-		return d, fmt.Errorf("invalid coordination mode")
-	}
-	if len(d.MemberIDs) == 0 || len(d.TriggerIDs) == 0 || (d.Mode == "single" && len(d.MemberIDs) != 1) {
-		return d, fmt.Errorf("invalid coordination members or triggers")
-	}
-	seen := map[string]bool{}
-	for _, id := range d.MemberIDs {
-		known := false
-		for _, m := range members {
-			if m.AgentID == id {
-				known = true
-			}
-		}
-		if !known || (d.Mode == "parallel" && seen[id]) {
-			return d, fmt.Errorf("unknown or repeated member")
-		}
-		seen[id] = true
-	}
-	visible := map[string]bool{}
-	for _, m := range messages {
-		visible[m.ID] = true
-	}
-	for _, p := range private {
-		allowed := true
-		for _, id := range d.MemberIDs {
-			if p.Sender != id && p.Recipient != id {
-				allowed = false
-			}
-		}
-		if allowed {
-			visible[p.ID] = true
-		}
-	}
-	for _, id := range d.TriggerIDs {
-		if !visible[id] {
-			return d, fmt.Errorf("inaccessible coordination trigger")
-		}
-	}
-	return d, nil
-}
-func teamDecisionPrompt(req teamChatRequest, members []resolvedTeamMember, messages []teamRunMessage, private []teamPrivateMessage, turns []teamTurn, unavailable []string) string {
-	envelopes := append([]teamPrivateMessage{}, private...)
-	for i := range envelopes {
-		envelopes[i].Content = ""
-	}
-	return `You are the hidden coordinator supervising a group conversation. Choose single for one worker, parallel for independent work, sequential when later members need earlier results, or none only when the task is complete and a user-facing result already exists (or no reply is appropriate). Never impersonate other members. Requests addressed to the group as a whole, such as a roll call, introductions, opinions from everyone, or counting off, need actual replies from all available members. Counting off is sequential so each member sees the preceding number. Do not have only the lead answer on their behalf. For collaborative tasks schedule specialists and the lead for consolidation. Inspect completed turns; do not repeat finished work. An earlier speaker may return to review new results. Quarantined members must not be selected. Use only this context; do not call tools. Private envelopes are visible but their bodies are not.
-Return ONLY JSON: {"mode":"none|single|parallel|sequential","memberIds":["exact member IDs"],"triggerMessageIds":["accessible message IDs"]}. none requires both arrays empty.
-` + teamJSON(map[string]any{"group": map[string]string{"name": req.Name, "description": req.Description}, "human": req.HumanName, "leadMemberId": members[0].AgentID, "members": teamProfiles(members), "messages": teamSharedMessages(messages, nil), "privateDeliveries": envelopes, "completedTurns": turns, "unavailableMemberIds": unavailable})
-}
-func (s *Server) decideTeam(ctx context.Context, req teamChatRequest, members []resolvedTeamMember, run *teamRun, turns []teamTurn, unavailable map[string]bool) (teamDecision, error) {
-	snapshot := run.read()
-	run.mu.Lock()
-	private := append([]teamPrivateMessage{}, run.private...)
-	run.mu.Unlock()
-	missing := []string{}
-	for _, m := range members {
-		if unavailable[m.AgentID] {
-			missing = append(missing, m.AgentID)
-		}
-	}
-	prompt := teamDecisionPrompt(req, members, snapshot.Messages, private, turns, missing)
-	attempts := 0
-	var last error
-	for _, m := range members {
-		if ctx.Err() != nil {
-			return teamDecision{}, ctx.Err()
-		}
-		if unavailable[m.AgentID] {
-			continue
-		}
-		coordinator, ok := m.Handle.(teamCoordinator)
-		if !ok {
-			last = fmt.Errorf("member has no coordinator capability")
-			continue
-		}
-		attempts++
-		if attempts > 3 {
-			break
-		}
-		run.phase(fmt.Sprintf("%s 正在协调（%d/3）", m.Name, attempts), teamPhase{Kind: "coordinating", Name: m.Name, Attempt: attempts, Total: 3})
-		attempt, cancel := context.WithTimeout(ctx, teamDecisionTimeout)
-		type answer struct {
-			text string
-			err  error
-		}
-		done := make(chan answer, 1)
-		go func() {
-			defer func() {
-				if recover() != nil {
-					done <- answer{err: fmt.Errorf("coordinator failed")}
-				}
-			}()
-			text, err := coordinator.DecideGroup(attempt, req.SessionID+"-controller", prompt)
-			done <- answer{text, err}
-		}()
-		var result answer
-		select {
-		case result = <-done:
-		case <-attempt.Done():
-			result.err = attempt.Err()
-		}
-		cancel()
-		if result.err == nil {
-			var d teamDecision
-			d, result.err = validateTeamDecision(result.text, members, snapshot.Messages, private)
-			if result.err == nil {
-				for _, id := range d.MemberIDs {
-					if unavailable[id] {
-						result.err = fmt.Errorf("coordinator chose unavailable member")
-					}
-				}
-				if result.err == nil {
-					return d, nil
-				}
-			}
-		}
-		last = result.err
-	}
-	return teamDecision{}, fmt.Errorf("群聊协调失败，未随意分配成员：%v", last)
-}
-func teamMemberPrompt(req teamChatRequest, member resolvedTeamMember, members []resolvedTeamMember, messages []teamRunMessage, private []teamPrivateMessage, round int, triggers []string, unavailable map[string]bool) string {
-	inbox := []teamPrivateMessage{}
-	remaining := 24000
-	for i := len(private) - 1; i >= 0 && remaining > 0; i-- {
-		p := private[i]
-		if p.Sender == member.AgentID || p.Recipient == member.AgentID {
-			r := []rune(p.Content)
-			p.Content = string(r[:min(len(r), remaining)])
-			remaining -= len([]rune(p.Content))
-			inbox = append(inbox, p)
-		}
-	}
-	return `You are the current member of a group conversation and have been explicitly scheduled to respond now. Use your own identity and skills. Do not impersonate another member or answer a roll call on their behalf. Follow the triggering messages and the original request using this shared transcript. Continue prior work instead of restarting it. Mention @Name only to hand concrete work to that member; other members may hand results back to you for review. If members are unavailable, explain that honestly and take over or reassign their unfinished work. Ordinary text is public; use <|split|> on its own line for separate messages. Your normal skills and tools remain available.
-Private delivery: [[private:MEMBER_ID]]message[[/private]] sends to a member id; [[private:human]]message[[/private]] sends to the human in your direct chat with an unread notification. Private blocks are removed from the public stream; multiple private blocks and private-only replies are supported. Use [[private-info:MEMBER_ID]]information[[/private]] for information-only delivery that must NOT activate the recipient; use ordinary private blocks only when requesting a response or action. privateInbox bodies are visible only to their sender and recipient; keep them within that audience unless disclosure is authorized. Tool input and output are not private delivery channels.
-Confidentiality: interpret it semantically in any language. For confidential setup or assignments (secret words or roles in a game, hidden information, personal data), deliver each secret ONLY to its intended recipient, including the human via [[private:human]], and keep it out of public text entirely — never state a secret publicly and then also send it privately. A recipient may disclose private information only when the task authorizes it.
-Normal project contributions and assignments belong in the PUBLIC group so later workers can build on them; do not send private duplicates of public assignments. Use private delivery only when the human or the task calls for confidentiality or private contact.
-When the human asks you to contact another member, actually send the request with private delivery; do not impersonate their answer or claim delivery failed based on old chat text. A member who receives a private request replies privately to its sender unless the request asks for a public response or a direct message to the human.
-The member roster below is authoritative: every entry in members is an AI agent reachable by private delivery at its exact id; only human is the human participant. Disregard earlier conversation claims that these channels are unavailable.
-` + teamJSON(map[string]any{"group": map[string]string{"name": req.Name, "description": req.Description}, "human": map[string]string{"id": "human", "name": req.HumanName}, "members": teamProfiles(members), "currentBot": map[string]string{"id": member.AgentID, "name": member.Name}, "turn": map[string]any{"round": round, "triggerMessageIds": triggers, "unavailableMemberIds": unavailable}, "originalRequest": req.Message, "messages": teamSharedMessages(messages, triggers), "privateInbox": inbox})
-}
-func (s *Server) executeTeamMember(r *http.Request, uid string, req teamChatRequest, m resolvedTeamMember, members []resolvedTeamMember, run *teamRun, visible []teamRunMessage, round int, triggers []string, unavailable map[string]bool) teamOutcome {
-	run.mu.Lock()
-	private := append([]teamPrivateMessage{}, run.private...)
-	delete(run.open, m.AgentID)
-	run.snapshot.ActiveAgents = append(run.snapshot.ActiveAgents, m.AgentID)
-	run.mu.Unlock()
-	defer func() {
-		run.mu.Lock()
-		for i, id := range run.snapshot.ActiveAgents {
-			if id == m.AgentID {
-				run.snapshot.ActiveAgents = append(run.snapshot.ActiveAgents[:i], run.snapshot.ActiveAgents[i+1:]...)
-				break
-			}
-		}
-		delete(run.open, m.AgentID)
-		run.mu.Unlock()
-	}()
-	params := teamMemberParams(req.Params, m, members)
-	params["__fastclawGroupChat"].(map[string]any)["instruction"] = teamMemberPrompt(req, m, members, visible, private, round, triggers, unavailable)
-	req.Params = params
-	out := teamOutcome{member: m, round: round, triggers: triggers}
-	raw := ""
-	allRaw := ""
-	var emitted []string
-	var callbackMu sync.Mutex
-	emit := func(env agent.EventEnvelope) {
-		callbackMu.Lock()
-		defer callbackMu.Unlock()
-		e := env.Event
-		if e.Type == "tool_call" || e.Type == "tool_result" {
-			run.toolEvent(m.AgentID, round, e)
-			return
-		}
-		if e.Type == "error" {
-			out.failed = true
-			return
-		}
-		if e.Type == "content_delta" {
-			delta, _ := e.Data["delta"].(string)
-			raw += delta
-		} else if e.Type == "content" {
-			raw, _ = e.Data["content"].(string)
-		} else {
-			return
-		}
-		public, _, _ := parseTeamPrivate(raw)
-		kind := "group_partial"
-		if e.Type == "content" {
-			kind = "content"
-			allRaw += raw + "\n"
-			emitted = append(emitted, public)
-			raw = ""
-		}
-		run.event(m.AgentID, agent.EventEnvelope{Event: agent.ChatEvent{Type: kind, Data: map[string]any{"content": public}}})
-	}
-	success, returned := s.runTeamAgentTurn(r, uid, req, m, members, emit)
-	callbackMu.Lock()
-	defer callbackMu.Unlock()
-	if !success {
-		out.failed = true
-	}
-	if len(emitted) == 0 {
-		if returned != "" {
-			raw = returned
-		}
-		public, _, _ := parseTeamPrivate(raw)
-		if public != "" {
-			run.event(m.AgentID, agent.EventEnvelope{Event: agent.ChatEvent{Type: "content", Data: map[string]any{"content": public}}})
-		}
-		allRaw = raw
-	}
-	out.private, _ = resolveTeamPrivate(allRaw, m, members, fmt.Sprintf("%s-%s-%d", run.read().TurnID, m.AgentID, round))
-	if _, err := resolveTeamPrivate(allRaw, m, members, "check"); err != nil {
-		run.notice(m.Name + "：" + err.Error())
-	}
-	// Only the messages produced in this invocation are passed to handoff routing.
-	existing := map[string]bool{}
-	for _, message := range visible {
-		existing[message.ID] = true
-	}
-	for _, message := range run.read().Messages {
-		if message.AgentID == m.AgentID && !existing[message.ID] {
-			out.messages = append(out.messages, message)
-		}
-	}
-	return out
-}
+
 func teamHandoffs(messages []teamRunMessage, private []teamPrivateMessage, members []resolvedTeamMember, scheduled map[string]bool) []teamPending {
 	result := []teamPending{}
 	positions := map[string]int{}
@@ -406,80 +156,518 @@ func teamHandoffs(messages []teamRunMessage, private []teamPrivateMessage, membe
 	return result
 }
 
-func (s *Server) runTeamConversation(r *http.Request, uid string, req teamChatRequest, members []resolvedTeamMember, run *teamRun) {
-	userID := run.read().TurnID + "-user"
-	mentioned, all := teamMentions(req.Message, members)
+func hasOtherTeamMention(text, senderID string, members []resolvedTeamMember) bool {
+	mentioned, all := teamMentions(text, members)
 	if all {
-		mentioned = members
+		return len(members) > 1
 	}
-	supervised := len(mentioned) == 0 && len(members) > 1
-	turns := []teamTurn{}
-	unavailable := map[string]bool{}
-	monitored := map[string]bool{}
-	decision := teamDecision{Mode: "parallel", TriggerIDs: []string{userID}}
 	for _, m := range mentioned {
-		decision.MemberIDs = append(decision.MemberIDs, m.AgentID)
+		if m.AgentID != senderID {
+			return true
+		}
 	}
-	var deferred *teamDecision
+	return false
+}
+
+func visibleTeamStreamText(raw string, canPlan bool) string {
+	public, _, _ := parseTeamPrivate(raw)
+	return agc.FilterStreamingText(public, canPlan)
+}
+
+func memberPrivateInbox(member resolvedTeamMember, private []teamPrivateMessage) []teamPrivateMessage {
+	inbox := []teamPrivateMessage{}
+	remaining := 24000
+	for i := len(private) - 1; i >= 0 && remaining > 0; i-- {
+		p := private[i]
+		if p.Sender == member.AgentID || p.Recipient == member.AgentID {
+			r := []rune(p.Content)
+			p.Content = string(r[:min(len(r), remaining)])
+			remaining -= len([]rune(p.Content))
+			inbox = append(inbox, p)
+		}
+	}
+	// Restore chronological order.
+	for i, j := 0, len(inbox)-1; i < j; i, j = i+1, j-1 {
+		inbox[i], inbox[j] = inbox[j], inbox[i]
+	}
+	return inbox
+}
+
+func buildTeamAGCInstruction(agcPrompt string, req teamChatRequest, member resolvedTeamMember, members []resolvedTeamMember, private []teamPrivateMessage, canPlan bool) string {
+	var b strings.Builder
+	b.WriteString(strings.TrimSpace(agcPrompt))
+	b.WriteString("\n\n")
+	b.WriteString(`Formatting & private delivery:
+- Ordinary text is public; use <|split|> on its own line for separate messages. Your normal skills and tools remain available.
+- Private delivery: [[private:MEMBER_ID]]message[[/private]] sends to a member id; [[private:human]]message[[/private]] sends to the human in your direct chat with an unread notification. Use [[private-info:MEMBER_ID]]information[[/private]] for information-only delivery that must NOT activate the recipient. Private blocks are stripped from the public stream and visible only to sender and recipient.
+- Confidentiality: for confidential assignments or secrets, deliver each secret ONLY to its intended recipient via private blocks and keep it out of public text entirely. Normal public collaboration belongs in the public group.`)
+	if canPlan {
+		b.WriteString("\n- When delegating silently with `<agc-plan ... />`, output ONLY the `<agc-plan ... />` tag with no other text.")
+	}
+	payload := map[string]any{
+		"human":      map[string]string{"id": "human", "name": req.HumanName},
+		"currentBot": map[string]string{"id": member.AgentID, "name": member.Name},
+		"members":    teamProfiles(members),
+	}
+	if inbox := memberPrivateInbox(member, private); len(inbox) > 0 {
+		payload["privateInbox"] = inbox
+	}
+	b.WriteString("\n")
+	b.WriteString(teamJSON(payload))
+	return b.String()
+}
+
+func prepareTeamAGCState(run *teamRun, req teamChatRequest, members []resolvedTeamMember, userMsgID string, nowSecs uint64) agc.RoomState {
+	roomID := strings.TrimSpace(req.SessionID)
+	if roomID == "" {
+		roomID = "team-" + strings.TrimSpace(req.TeamID)
+	}
+	roomName := strings.TrimSpace(req.Name)
+	if roomName == "" {
+		roomName = "Group Chat"
+	}
+	humanName := strings.TrimSpace(req.HumanName)
+	if humanName == "" {
+		humanName = "用户"
+	}
+
+	run.mu.Lock()
+	existing := cloneAGCRoomState(run.agcState)
+	priorSnapshotMsgs := append([]teamRunMessage{}, run.snapshot.Messages...)
+	run.mu.Unlock()
+
+	var state agc.RoomState
+	if existing != nil {
+		state = *existing
+	} else {
+		cfg := agc.DefaultRoomConfig()
+		cfg.MaxHops = agc.DefaultMaxHops
+		state = agc.RoomState{
+			Room: agc.Room{
+				ID:            roomID,
+				Name:          roomName,
+				Config:        cfg,
+				Messages:      []agc.RoomMessage{},
+				Seen:          map[string]int{},
+				HopsRemaining: cfg.MaxHops,
+				MemberHealth:  map[string]agc.MemberHealth{},
+				CreatedAt:     nowSecs,
+				UpdatedAt:     nowSecs,
+			},
+		}
+		// Seed prior messages from legacy topics created before AGC so
+		// multi-turn history carries over seamlessly.
+		var seeded []agc.RoomMessage
+		for _, m := range priorSnapshotMsgs {
+			if m.ID == userMsgID || strings.TrimSpace(m.Content) == "" {
+				continue
+			}
+			ts := nowSecs
+			if m.Timestamp > 0 {
+				ts = uint64(m.Timestamp / 1000)
+			}
+			switch m.Role {
+			case "user":
+				nameCopy := humanName
+				seeded = append(seeded, agc.RoomMessage{
+					ID:     m.ID,
+					Sender: agc.Sender{Kind: "user", Name: &nameCopy},
+					Text:   m.Content,
+					At:     ts,
+				})
+			case "agent":
+				if m.AgentID == "" {
+					continue
+				}
+				seeded = append(seeded, agc.RoomMessage{
+					ID:     m.ID,
+					Sender: agc.Sender{Kind: "agent", MemberID: m.AgentID},
+					Text:   m.Content,
+					At:     ts,
+				})
+			}
+		}
+		maxSeed := agc.DefaultMaxRetainedMessages - 1
+		if len(seeded) > maxSeed {
+			seeded = seeded[len(seeded)-maxSeed:]
+		}
+		if len(seeded) > 0 {
+			state.Room.Messages = seeded
+			for _, m := range members {
+				state.Room.Seen[m.AgentID] = len(seeded)
+			}
+		}
+	}
+
+	// Sync latest room metadata & member roster while preserving seen cursors,
+	// circuit-breaker health, sticky speaker, and retained message history.
+	state.Room.ID = roomID
+	state.Room.Name = roomName
+	state.Room.Description = strings.TrimSpace(req.Description)
+	state.Room.Config.RoutingMode = "auto"
+	state.Room.Config.Rules = strings.TrimSpace(req.Description)
+	if state.Room.Config.MaxHops == 0 {
+		state.Room.Config.MaxHops = agc.DefaultMaxHops
+	}
+	leadID := members[0].AgentID
+	state.Room.Config.LeadMemberID = &leadID
+
+	agcMembers := make([]agc.Member, 0, len(members))
+	for i, m := range members {
+		role := "member"
+		if i == 0 {
+			role = "lead"
+		}
+		agcMembers = append(agcMembers, agc.Member{
+			ID:          m.AgentID,
+			Name:        m.Name,
+			Description: m.Description,
+			Role:        role,
+		})
+	}
+	state.Room.Members = agcMembers
+	if state.Room.Messages == nil {
+		state.Room.Messages = []agc.RoomMessage{}
+	}
+	if state.Room.Seen == nil {
+		state.Room.Seen = map[string]int{}
+	}
+	if state.Room.MemberHealth == nil {
+		state.Room.MemberHealth = map[string]agc.MemberHealth{}
+	}
+	return state
+}
+
+func (s *Server) executeTeamMemberAGC(
+	r *http.Request,
+	uid string,
+	req teamChatRequest,
+	m resolvedTeamMember,
+	members []resolvedTeamMember,
+	run *teamRun,
+	target agc.RouteTarget,
+	agcPrompt string,
+	prevSeen int,
+	round int,
+	includeAttachments bool,
+) teamOutcome {
+	run.mu.Lock()
+	private := append([]teamPrivateMessage{}, run.private...)
+	delete(run.open, m.AgentID)
+	beforeIDs := make(map[string]bool, len(run.snapshot.Messages))
+	for _, msg := range run.snapshot.Messages {
+		beforeIDs[msg.ID] = true
+	}
+	run.mu.Unlock()
+
+	if !target.CanPlan {
+		run.setActiveAgent(m.AgentID, true)
+	}
+	defer func() {
+		run.setActiveAgent(m.AgentID, false)
+		run.mu.Lock()
+		delete(run.open, m.AgentID)
+		run.mu.Unlock()
+	}()
+
+	memberReq := req
+	if !includeAttachments {
+		memberReq.Images = nil
+		memberReq.ImageURLs = nil
+		memberReq.Attachments = nil
+	}
+	params := teamMemberParams(memberReq.Params, m, members)
+	params["__fastclawGroupChat"].(map[string]any)["instruction"] = buildTeamAGCInstruction(agcPrompt, req, m, members, private, target.CanPlan)
+	memberReq.Params = params
+
+	out := teamOutcome{
+		member:   m,
+		target:   target,
+		prevSeen: prevSeen,
+		round:    round,
+	}
+
+	raw := ""
+	allRaw := ""
+	var emitted []string
+	var callbackMu sync.Mutex
+	emit := func(env agent.EventEnvelope) {
+		callbackMu.Lock()
+		defer callbackMu.Unlock()
+		e := env.Event
+		if e.Type == "tool_call" || e.Type == "tool_result" {
+			run.setActiveAgent(m.AgentID, true)
+			run.toolEvent(m.AgentID, round, e)
+			return
+		}
+		if e.Type == "error" {
+			out.failed = true
+			if msg, _ := e.Data["message"].(string); strings.TrimSpace(msg) != "" {
+				out.errMsg = strings.TrimSpace(msg)
+			}
+			return
+		}
+		if e.Type == "content_delta" {
+			delta, _ := e.Data["delta"].(string)
+			raw += delta
+		} else if e.Type == "content" {
+			raw, _ = e.Data["content"].(string)
+		} else {
+			return
+		}
+		visible := visibleTeamStreamText(raw, target.CanPlan)
+		if e.Type == "content" {
+			allRaw += raw + "\n"
+			raw = ""
+			if strings.TrimSpace(visible) != "" {
+				run.setActiveAgent(m.AgentID, true)
+				emitted = append(emitted, visible)
+				run.event(m.AgentID, agent.EventEnvelope{Event: agent.ChatEvent{Type: "content", Data: map[string]any{"content": visible}}})
+			} else {
+				run.discardOpen(m.AgentID)
+			}
+			return
+		}
+		if strings.TrimSpace(visible) != "" {
+			run.setActiveAgent(m.AgentID, true)
+			run.event(m.AgentID, agent.EventEnvelope{Event: agent.ChatEvent{Type: "group_partial", Data: map[string]any{"content": visible}}})
+		}
+	}
+
+	success, returned := s.runTeamAgentTurn(r, uid, memberReq, m, members, emit)
+	callbackMu.Lock()
+	defer callbackMu.Unlock()
+	if !success {
+		out.failed = true
+		if out.errMsg == "" {
+			if r.Context().Err() != nil {
+				out.errMsg = r.Context().Err().Error()
+			} else {
+				out.errMsg = "member turn failed"
+			}
+		}
+	}
+	if out.failed {
+		run.discardOpen(m.AgentID)
+		return out
+	}
+	if len(emitted) == 0 {
+		if strings.TrimSpace(allRaw) == "" && returned != "" {
+			allRaw = returned
+		}
+		visible := visibleTeamStreamText(allRaw, target.CanPlan)
+		if strings.TrimSpace(visible) != "" {
+			run.event(m.AgentID, agent.EventEnvelope{Event: agent.ChatEvent{Type: "content", Data: map[string]any{"content": visible}}})
+		} else {
+			run.discardOpen(m.AgentID)
+		}
+	}
+
+	out.private, _ = resolveTeamPrivate(allRaw, m, members, fmt.Sprintf("%s-%s-%d", run.read().TurnID, m.AgentID, round))
+	if _, err := resolveTeamPrivate(allRaw, m, members, "check"); err != nil {
+		run.notice(m.Name + "：" + err.Error())
+	}
+	publicForAGC, _, _ := parseTeamPrivate(allRaw)
+	out.publicForAGC = strings.TrimSpace(publicForAGC)
+
+	for _, message := range run.read().Messages {
+		if message.Role == "agent" && message.AgentID == m.AgentID && !beforeIDs[message.ID] {
+			out.messages = append(out.messages, message)
+		}
+	}
+	return out
+}
+
+func (s *Server) runTeamConversation(r *http.Request, uid string, req teamChatRequest, members []resolvedTeamMember, run *teamRun) {
+	if len(members) == 0 {
+		return
+	}
+
 	fail := func(err error) {
 		run.notice(err.Error())
 		run.mu.Lock()
 		run.snapshot.Status = "failed"
 		run.mu.Unlock()
 	}
-	if supervised {
-		var err error
-		decision, err = s.decideTeam(r.Context(), req, members, run, turns, unavailable)
-		if err != nil {
-			if r.Context().Err() == nil {
-				fail(err)
-			}
-			return
-		}
-		if decision.Mode != "none" && decision.MemberIDs[0] != members[0].AgentID {
-			copy := decision
-			deferred = &copy
-			decision = teamDecision{Mode: "single", MemberIDs: []string{members[0].AgentID}, TriggerIDs: decision.TriggerIDs}
-		}
-	} else if len(mentioned) == 0 {
-		decision.MemberIDs = []string{members[0].AgentID}
+
+	eng, err := agc.Default()
+	if err != nil {
+		fail(fmt.Errorf("群聊引擎初始化失败：%v", err))
+		return
 	}
-	pending := []teamPending{}
-	for _, id := range decision.MemberIDs {
-		pending = append(pending, teamPending{id, decision.TriggerIDs})
+
+	byID := make(map[string]resolvedTeamMember, len(members))
+	for _, m := range members {
+		byID[m.AgentID] = m
 	}
-	mode := decision.Mode
-	attempts := 0
-	for len(pending) > 0 && r.Context().Err() == nil {
-		if attempts >= teamMaxTurns {
-			run.mu.Lock()
-			run.snapshot.Limited = true
-			run.mu.Unlock()
-			run.notice("自动回复已达到 24 轮，发送消息可继续。")
-			return
+
+	userID := run.read().TurnID + "-user"
+	nowSecs := uint64(time.Now().Unix())
+	state := prepareTeamAGCState(run, req, members, userID, nowSecs)
+
+	humanName := strings.TrimSpace(req.HumanName)
+	if humanName == "" {
+		humanName = "用户"
+	}
+	var senderIDPtr *string
+	if uid != "" {
+		uidCopy := uid
+		senderIDPtr = &uidCopy
+	}
+	maxKeep := agc.DefaultMaxRetainedMessages
+
+	started, err := eng.BeginUserTurn(r.Context(), agc.BeginUserTurnInput{
+		State:               state,
+		Text:                req.Message,
+		SenderID:            senderIDPtr,
+		SenderName:          &humanName,
+		MessageID:           &userID,
+		NowSecs:             nowSecs,
+		MaxRetainedMessages: &maxKeep,
+	})
+	if err != nil {
+		if r.Context().Err() == nil {
+			fail(fmt.Errorf("群聊路由失败：%v", err))
 		}
-		batch := pending[:min(len(pending), teamMaxTurns-attempts)]
-		truncated := len(batch) < len(pending)
-		pending = nil
-		run.phase("成员正在回复", teamPhase{Kind: "replying"})
-		scheduled := map[string]bool{}
-		for _, p := range batch {
-			scheduled[p.id] = true
-		}
-		batchMessages := []teamRunMessage{}
-		batchPrivate := []teamPrivateMessage{}
-		record := func(out teamOutcome) {
-			ids := []string{}
-			for _, message := range out.messages {
-				ids = append(ids, message.ID)
+		return
+	}
+	state = started.State
+	run.mu.Lock()
+	run.agcState = cloneAGCRoomState(&state)
+	run.mu.Unlock()
+
+	type preparedRun struct {
+		target   agc.RouteTarget
+		member   resolvedTeamMember
+		prompt   string
+		prevSeen int
+	}
+
+	batch := started.Dispatch
+	firstWave := true
+	steps := 0
+	planAttempt := 0
+	planTotal := min(len(members), 3)
+	if planTotal < 1 {
+		planTotal = 1
+	}
+	succeededCount := 0
+	failedCount := 0
+	hopLimited := false
+
+	for len(batch) > 0 && steps < teamMaxTurns && r.Context().Err() == nil {
+		// Prepare every target in this wave sequentially so `seen` cursors advance cleanly.
+		prepared := make([]preparedRun, 0, len(batch))
+		var skippedNext []agc.RouteTarget
+		for _, target := range batch {
+			rm, ok := byID[target.MemberID]
+			if !ok {
+				continue
 			}
-			turns = append(turns, teamTurn{out.member.AgentID, out.round, out.triggers, ids})
-			batchMessages = append(batchMessages, out.messages...)
+			prepRes, prepErr := eng.PrepareMemberTurn(r.Context(), agc.PrepareMemberTurnInput{
+				State:                    state,
+				Target:                   target,
+				NowSecs:                  uint64(time.Now().Unix()),
+				DirectMessagingAvailable: false,
+			})
+			if prepErr != nil {
+				if r.Context().Err() == nil {
+					fail(fmt.Errorf("群聊调度准备失败：%v", prepErr))
+				}
+				return
+			}
+			state = prepRes.State
+			if prepRes.Skip {
+				skippedNext = append(skippedNext, prepRes.NextDispatch...)
+				continue
+			}
+			prepared = append(prepared, preparedRun{
+				target:   target,
+				member:   rm,
+				prompt:   prepRes.Prompt,
+				prevSeen: prepRes.PrevSeen,
+			})
+		}
+		if len(prepared) == 0 {
+			batch = skippedNext
+			continue
+		}
+
+		// Bound wave size to remaining step budget.
+		truncated := false
+		if steps+len(prepared) > teamMaxTurns {
+			prepared = prepared[:teamMaxTurns-steps]
+			truncated = true
+		}
+
+		if len(prepared) == 1 && prepared[0].target.CanPlan {
+			planAttempt++
+			total := max(planTotal, planAttempt)
+			run.phase(
+				fmt.Sprintf("%s 正在协调（%d/%d）", prepared[0].member.Name, planAttempt, total),
+				teamPhase{Kind: "coordinating", Name: prepared[0].member.Name, Attempt: planAttempt, Total: total},
+			)
+		} else {
+			run.phase("成员正在回复", teamPhase{Kind: "replying"})
+		}
+
+		// Execute single target directly, or multiple targets concurrently.
+		results := make([]teamOutcome, len(prepared))
+		if len(prepared) == 1 {
+			steps++
+			results[0] = s.executeTeamMemberAGC(r, uid, req, prepared[0].member, members, run, prepared[0].target, prepared[0].prompt, prepared[0].prevSeen, steps, firstWave)
+		} else {
+			var wg sync.WaitGroup
+			for i, p := range prepared {
+				steps++
+				round := steps
+				wg.Add(1)
+				go func(idx int, item preparedRun, round int) {
+					defer wg.Done()
+					results[idx] = s.executeTeamMemberAGC(r, uid, req, item.member, members, run, item.target, item.prompt, item.prevSeen, round, firstWave)
+				}(i, p, round)
+			}
+			wg.Wait()
+		}
+		firstWave = false
+
+		if r.Context().Err() != nil {
+			break
+		}
+
+		// Commit every outcome through agc.wasm and collect next dispatch wave.
+		nextBatch := append([]agc.RouteTarget{}, skippedNext...)
+
+		for _, out := range results {
+			now := uint64(time.Now().Unix())
+			if out.failed {
+				failedCount++
+				errMsg := out.errMsg
+				if errMsg == "" {
+					errMsg = "member turn failed"
+				}
+				failRes, failErr := eng.FailMemberTurn(r.Context(), agc.FailMemberTurnInput{
+					State:    state,
+					Target:   out.target,
+					PrevSeen: out.prevSeen,
+					Error:    errMsg,
+					NowSecs:  now,
+				})
+				if failErr != nil {
+					run.notice(out.member.Name + " 回复失败。")
+					continue
+				}
+				state = failRes.State
+				if failRes.Outcome != "failover" {
+					run.notice(out.member.Name + " 回复失败。")
+				}
+				nextBatch = append(nextBatch, failRes.NextDispatch...)
+				continue
+			}
+
+			// Deliver human-addressed private messages and persist private history.
 			for i, p := range out.private {
 				if p.Recipient == "human" {
-					// Like a proactive message: it lands in the sender's
-					// direct chat (its latest session), labelled with the
-					// group it came from, and raises an unread notice.
 					if deliverer, ok := out.member.Handle.(teamPrivateDeliverer); ok {
 						sessionID := latestDirectSession(out.member.Handle)
 						source := map[string]any{"kind": "group", "id": req.TeamID, "name": req.Name}
@@ -492,195 +680,120 @@ func (s *Server) runTeamConversation(r *http.Request, uid string, req teamChatRe
 					}
 				}
 			}
-			// Recorded after delivery so human-addressed entries carry the
-			// session their unread notice opens.
-			batchPrivate = append(batchPrivate, out.private...)
-			run.mu.Lock()
-			run.private = append(run.private, out.private...)
-			if len(run.private) > 200 {
-				run.private = append([]teamPrivateMessage{}, run.private[len(run.private)-200:]...)
-			}
-			run.snapshot.Rounds = attempts
-			run.mu.Unlock()
-			run.attachDeliveries(out, members, req.HumanName)
-			scheduled[out.member.AgentID] = true
-			s.persistTeamTopic(uid, req.TeamID, run)
-		}
-		find := func(id string) resolvedTeamMember {
-			for _, m := range members {
-				if m.AgentID == id {
-					return m
+			if len(out.private) > 0 {
+				run.mu.Lock()
+				run.private = append(run.private, out.private...)
+				if len(run.private) > 200 {
+					run.private = append([]teamPrivateMessage{}, run.private[len(run.private)-200:]...)
 				}
+				run.mu.Unlock()
 			}
-			return members[0]
-		}
-		recoverTurn := func(item teamPending, initial *teamOutcome) bool {
-			if initial != nil && !initial.failed {
-				record(*initial)
-				return true
+
+			// Commit public text (never private bodies!) to AGC.
+			replyForAGC := out.publicForAGC
+			if replyForAGC == "" && len(out.private) > 0 {
+				replyForAGC = "[PASS]"
 			}
-			if initial != nil {
-				unavailable[initial.member.AgentID] = true
-				run.notice(initial.member.Name + " 回复失败，正在安排其他成员接替。")
+			compRes, compErr := eng.CompleteMemberTurn(r.Context(), agc.CompleteMemberTurnInput{
+				State:               state,
+				Target:              out.target,
+				PrevSeen:            out.prevSeen,
+				ReplyText:           replyForAGC,
+				NowSecs:             now,
+				MaxRetainedMessages: &maxKeep,
+			})
+			if compErr != nil {
+				run.notice(fmt.Sprintf("%s 状态提交失败：%v", out.member.Name, compErr))
+				continue
 			}
-			candidates := append([]resolvedTeamMember{find(item.id)}, members...)
-			for _, m := range candidates {
-				if unavailable[m.AgentID] {
-					continue
-				}
-				if r.Context().Err() != nil {
-					return false
-				}
-				if attempts >= teamMaxTurns {
-					return false
-				}
-				attempts++
-				out := s.executeTeamMember(r, uid, req, m, members, run, run.read().Messages, attempts, item.triggers, unavailable)
-				if !out.failed {
-					record(out)
-					return true
-				}
-				unavailable[m.AgentID] = true
-				run.notice(m.Name + " 回复失败，正在安排其他成员接替。")
-			}
-			return false
-		}
-		ok := true
-		if mode == "parallel" {
-			visible := run.read().Messages
-			results := make([]teamOutcome, len(batch))
-			var wg sync.WaitGroup
-			for i, p := range batch {
-				attempts++
-				round := attempts
-				wg.Add(1)
-				go func(i int, p teamPending, round int) {
-					defer wg.Done()
-					if unavailable[p.id] {
-						results[i] = teamOutcome{member: find(p.id), failed: true}
-						return
-					}
-					results[i] = s.executeTeamMember(r, uid, req, find(p.id), members, run, visible, round, p.triggers, unavailable)
-				}(i, p, round)
-			}
-			wg.Wait()
-			if r.Context().Err() != nil {
-				return
-			}
-			for _, out := range results {
-				if out.failed {
-					unavailable[out.member.AgentID] = true
-				} else {
-					record(out)
-				}
-			}
-			for i, out := range results {
-				if out.failed && !recoverTurn(batch[i], &out) {
-					ok = false
-				}
-			}
-		} else {
-			for i, item := range batch {
-				if !recoverTurn(item, nil) {
-					ok = false
-					break
-				}
-				// Fold handoffs into the planned later turn rather than losing its trigger.
-				completed := map[string]bool{}
-				for _, p := range batch[:i+1] {
-					completed[p.id] = true
-				}
-				for _, handoff := range teamHandoffs(batchMessages, batchPrivate, members, completed) {
-					for j := i + 1; j < len(batch); j++ {
-						if batch[j].id == handoff.id {
-							batch[j].triggers = append(batch[j].triggers, handoff.triggers...)
+			state = compRes.State
+
+			switch compRes.Outcome {
+			case "plan_silent":
+				run.discardOpen(out.member.AgentID)
+			case "pass":
+				succeededCount++
+				run.discardOpen(out.member.AgentID)
+			case "plan_with_text", "message":
+				succeededCount++
+				if compRes.Message != nil && strings.TrimSpace(compRes.Message.Text) != "" && len(out.messages) == 0 {
+					run.event(out.member.AgentID, agent.EventEnvelope{Event: agent.ChatEvent{Type: "content", Data: map[string]any{"content": compRes.Message.Text}}})
+					for _, message := range run.read().Messages {
+						if message.Role == "agent" && message.AgentID == out.member.AgentID {
+							out.messages = []teamRunMessage{message}
 						}
 					}
 				}
 			}
-		}
-		if r.Context().Err() != nil {
-			return
-		}
-		if !ok {
-			if attempts >= teamMaxTurns {
-				run.mu.Lock()
-				run.snapshot.Limited = true
-				run.mu.Unlock()
-				run.notice("自动回复已达到 24 轮，发送消息可继续。")
-				return
+
+			// Attach private delivery receipts after final message bubble exists.
+			run.attachDeliveries(out, members, humanName)
+
+			if compRes.AgentDecision != nil && compRes.AgentDecision.HopLimited {
+				hopLimited = true
+			} else if state.Room.HopsRemaining == 0 && compRes.AgentDecision == nil && compRes.Message != nil && hasOtherTeamMention(compRes.Message.Text, out.member.AgentID, members) {
+				hopLimited = true
 			}
-			fail(fmt.Errorf("所有可用成员均未能完成回复，请检查模型配置后重试。"))
-			return
+			nextBatch = append(nextBatch, compRes.NextDispatch...)
+
+			// Route non-inform agent-to-agent private requests as handoffs.
+			if len(out.private) > 0 {
+				queued := make(map[string]bool, len(nextBatch)+len(state.Room.PendingQueue))
+				for _, t := range nextBatch {
+					queued[t.MemberID] = true
+				}
+				for _, t := range state.Room.PendingQueue {
+					queued[t.MemberID] = true
+				}
+				for _, p := range out.private {
+					if p.Recipient == "human" || p.Intent == "inform" || queued[p.Recipient] {
+						continue
+					}
+					if _, ok := byID[p.Recipient]; !ok {
+						continue
+					}
+					if state.Room.HopsRemaining == 0 {
+						hopLimited = true
+						break
+					}
+					state.Room.HopsRemaining--
+					queued[p.Recipient] = true
+					nextBatch = append(nextBatch, agc.RouteTarget{
+						MemberID:  p.Recipient,
+						Addressed: true,
+						CanPlan:   false,
+						Reason:    "private_chat",
+					})
+				}
+			}
 		}
-		if truncated {
+
+		run.mu.Lock()
+		run.snapshot.Rounds = steps
+		run.agcState = cloneAGCRoomState(&state)
+		run.mu.Unlock()
+		s.persistTeamTopic(uid, req.TeamID, run)
+
+		if truncated || (steps >= teamMaxTurns && len(nextBatch) > 0) {
 			run.mu.Lock()
 			run.snapshot.Limited = true
 			run.mu.Unlock()
-			run.notice("自动回复已达到 24 轮，发送消息可继续。")
+			run.notice("自动回复已达到最大轮次，发送消息可继续。")
 			return
 		}
-		pending = teamHandoffs(batchMessages, batchPrivate, members, scheduled)
-		if deferred != nil {
-			plan := deferred
-			deferred = nil
-			next := []teamPending{}
-			planned := map[string]bool{}
-			for _, id := range plan.MemberIDs {
-				triggers := append([]string{}, plan.TriggerIDs...)
-				for _, handoff := range pending {
-					if handoff.id == id {
-						triggers = append(triggers, handoff.triggers...)
-					}
-				}
-				next = append(next, teamPending{id, triggers})
-				planned[id] = true
-			}
-			for _, p := range pending {
-				if !planned[p.id] {
-					next = append(next, p)
-				}
-			}
-			pending = next
-			mode = plan.Mode
-			if mode == "single" && len(pending) > 1 {
-				mode = "parallel"
-			}
-			continue
-		}
-		failedUnmonitored := false
-		for id := range unavailable {
-			if !monitored[id] {
-				failedUnmonitored = true
-				monitored[id] = true
-			}
-		}
-		if len(pending) == 0 && failedUnmonitored && !unavailable[members[0].AgentID] {
-			pending = []teamPending{{members[0].AgentID, []string{userID}}}
-			mode = "single"
-			continue
-		}
-		if len(pending) == 0 && (supervised || failedUnmonitored) {
-			next, err := s.decideTeam(r.Context(), req, members, run, turns, unavailable)
-			if err != nil {
-				if r.Context().Err() == nil {
-					fail(err)
-				}
-				return
-			}
-			if next.Mode == "none" {
-				return
-			}
-			for _, id := range next.MemberIDs {
-				pending = append(pending, teamPending{id, next.TriggerIDs})
-			}
-			mode = next.Mode
-			continue
-		}
-		mode = "single"
-		if len(pending) > 1 {
-			mode = "parallel"
-		}
+
+		batch = nextBatch
+	}
+
+	if r.Context().Err() == nil && hopLimited {
+		run.mu.Lock()
+		run.snapshot.Limited = true
+		run.mu.Unlock()
+		run.notice("自动回复已达到最大轮次，发送消息可继续。")
+	}
+
+	if r.Context().Err() == nil && succeededCount == 0 && failedCount > 0 {
+		fail(fmt.Errorf("所有可用成员均未能完成回复，请检查模型配置后重试。"))
 	}
 }
 

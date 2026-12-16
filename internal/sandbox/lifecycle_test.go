@@ -151,6 +151,104 @@ func TestLifecycle_IdleEviction(t *testing.T) {
 	}
 }
 
+type blockingExecutor struct {
+	fakeExecutor
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingExecutor) Exec(ctx context.Context, command string, timeout time.Duration) (string, error) {
+	atomic.AddInt32(&b.execs, 1)
+	select {
+	case <-b.started:
+	default:
+		close(b.started)
+	}
+	<-b.release
+	return "done", nil
+}
+
+type blockingPool struct {
+	mu       sync.Mutex
+	creates  int32
+	releases int32
+	ex       *blockingExecutor
+}
+
+func (p *blockingPool) Get(ctx context.Context, agentID, projectID, sessionID string) (Executor, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.ex != nil {
+		return p.ex, nil
+	}
+	atomic.AddInt32(&p.creates, 1)
+	p.ex = &blockingExecutor{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	return p.ex, nil
+}
+
+func (p *blockingPool) Release(agentID, projectID, sessionID string) error {
+	atomic.AddInt32(&p.releases, 1)
+	return nil
+}
+
+func (p *blockingPool) Backend() string { return "blocking" }
+func (p *blockingPool) CloseAll()       {}
+
+// TestLifecycle_DoesNotEvictDuringInFlightExec proves a long-running Exec
+// that exceeds idleTTL is never evicted out from under the running command.
+func TestLifecycle_DoesNotEvictDuringInFlightExec(t *testing.T) {
+	inner := &blockingPool{}
+	lp := NewLifecyclePool(inner, 40*time.Millisecond, 15*time.Millisecond)
+	lp.Start()
+	defer lp.CloseAll()
+
+	ex, err := lp.Get(context.Background(), "render", "", "s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := ex.Exec(context.Background(), "ffmpeg ...", time.Second)
+		done <- err
+	}()
+
+	// Wait for Exec to actually start inside the sandbox.
+	deadline := time.Now().Add(time.Second)
+	for {
+		inner.mu.Lock()
+		b := inner.ex
+		inner.mu.Unlock()
+		if b != nil {
+			<-b.started
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for blocking exec to start")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Sleep well past idleTTL while the command is still running.
+	time.Sleep(120 * time.Millisecond)
+	if got := atomic.LoadInt32(&inner.releases); got != 0 {
+		t.Fatalf("sandbox was evicted while Exec was still in flight (releases=%d)", got)
+	}
+
+	// Let Exec finish; after another idleTTL window it SHOULD be evicted.
+	close(inner.ex.release)
+	if err := <-done; err != nil {
+		t.Fatalf("exec failed: %v", err)
+	}
+	time.Sleep(120 * time.Millisecond)
+	if got := atomic.LoadInt32(&inner.releases); got < 1 {
+		t.Fatalf("expected sandbox to be evicted once idle after Exec finished; releases=%d", got)
+	}
+}
+
 // fakeWorkspace is an in-memory workspace.Store for tests that stashes
 // objects under {agent}/{path}. Minimal fields — enough for hydrate to
 // iterate and read.

@@ -46,6 +46,7 @@ import (
 	"github.com/fastclaw-ai/fastclaw/internal/toolproviders"
 	"github.com/fastclaw-ai/fastclaw/internal/toolproviders/imagegen"
 	"github.com/fastclaw-ai/fastclaw/internal/toolproviders/tts"
+	"github.com/fastclaw-ai/fastclaw/internal/toolproviders/videogen"
 	"github.com/fastclaw-ai/fastclaw/internal/toolproviders/webfetch"
 	"github.com/fastclaw-ai/fastclaw/internal/toolproviders/websearch"
 	"github.com/fastclaw-ai/fastclaw/internal/usage"
@@ -60,6 +61,7 @@ var toolProviderRegistry = func() *toolproviders.Registry {
 	websearch.RegisterAll(r)
 	webfetch.RegisterAll(r)
 	imagegen.RegisterAll(r)
+	videogen.RegisterAll(r)
 	tts.RegisterAll(r)
 	return r
 }()
@@ -104,8 +106,8 @@ func DiagnoseAgent(ctx context.Context, st store.Store, agentRef string) (string
 // as ready when its core tool was never wired.
 func agentToolAvailability(cfg *config.Config, agentID string) map[string]bool {
 	resolved := cfg.MergedAgentConfig(config.AgentEntry{ID: agentID})
-	out := make(map[string]bool, 4)
-	for _, category := range []string{"web_search", "image_gen", "tts", "web_fetch"} {
+	out := make(map[string]bool, 5)
+	for _, category := range []string{"web_search", "image_gen", "video_gen", "tts", "web_fetch"} {
 		out[category] = buildToolChainFromResolved(resolved, category) != nil
 	}
 	// web_fetch always exists — a direct built-in fetcher is registered
@@ -140,6 +142,9 @@ func registerAgentToolChains(cfg *config.Config, agents []*agent.Agent) {
 		}
 		if chain := buildToolChainFromResolved(resolved, "image_gen"); chain != nil {
 			ag.RegisterImageGenChain(chain)
+		}
+		if chain := buildToolChainFromResolved(resolved, "video_gen"); chain != nil {
+			ag.RegisterVideoGenChain(chain)
 		}
 		if chain := buildToolChainFromResolved(resolved, "tts"); chain != nil {
 			ag.RegisterTTSChain(chain)
@@ -189,6 +194,7 @@ func buildToolChainFromResolved(resolved config.ResolvedAgent, category string) 
 		return nil
 	}
 	providers := resolved.ToolProviders
+	modelProviders := resolved.Providers
 	chain := &toolproviders.Chain{
 		Category:     category,
 		Order:        order,
@@ -196,10 +202,26 @@ func buildToolChainFromResolved(resolved config.ResolvedAgent, category string) 
 		Registry:     toolProviderRegistry,
 		GetConfig: func(name string) toolproviders.ProviderConfig {
 			pc := providers[name]
-			redact.Register(pc.APIKey)
+			apiKey := pc.APIKey
+			endpoint := pc.Endpoint
+			// gRouter serves chat, image, and video from the same gateway + key:
+			// when a user already configured gRouter under Models and omits the
+			// key or endpoint under Tools, inherit it so they don't configure
+			// the same credentials twice.
+			if name == "grouter" {
+				if mp, ok := modelProviders["grouter"]; ok {
+					if strings.TrimSpace(apiKey) == "" {
+						apiKey = mp.APIKey
+					}
+					if strings.TrimSpace(endpoint) == "" {
+						endpoint = mp.APIBase
+					}
+				}
+			}
+			redact.Register(apiKey)
 			return toolproviders.ProviderConfig{
-				APIKey:   pc.APIKey,
-				Endpoint: pc.Endpoint,
+				APIKey:   apiKey,
+				Endpoint: endpoint,
 				Options:  pc.Options,
 			}
 		},
@@ -452,7 +474,7 @@ func New(env *config.EnvConfig) (*Gateway, error) {
 	}
 	taskTimeoutSec := taskCfg.TaskTimeoutSec
 	if taskTimeoutSec <= 0 {
-		taskTimeoutSec = 300
+		taskTimeoutSec = 900
 	}
 	taskTimeout := time.Duration(taskTimeoutSec) * time.Second
 

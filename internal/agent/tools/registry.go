@@ -311,6 +311,10 @@ type Registry struct {
 	// configuration. Without that fail-closed default, a missed wire
 	// silently makes every chatter an admin.
 	callerIsAdmin bool
+	// turnParams carries the per-request structured params passed on the
+	// current turn (e.g. /v1/chat/completions `params`: capability, model,
+	// aspect_ratio, resolution, duration). Set per-turn by the agent loop.
+	turnParams map[string]any
 	// envProvider + skillDirs cache the skill-env injection wiring set
 	// at agent boot via RegisterExecWithSkillEnv so a later
 	// SetExecutor (per-session) can re-register the sandboxed exec
@@ -578,6 +582,19 @@ func (r *Registry) ProjectID() string {
 // creating a project.
 func (r *Registry) SessionID() string {
 	return r.sessionID
+}
+
+// SetTurnParams attaches the calling turn's structured params (from the
+// request's `params` object) so provider-backed tools such as image_gen,
+// image_edit, and video_gen can honor caller-selected model / aspect /
+// resolution / duration hints.
+func (r *Registry) SetTurnParams(params map[string]any) {
+	r.turnParams = params
+}
+
+// TurnParams returns the per-turn structured params, or nil.
+func (r *Registry) TurnParams() map[string]any {
+	return r.turnParams
 }
 
 // EffectiveUserID returns the user the in-flight turn acts as: the

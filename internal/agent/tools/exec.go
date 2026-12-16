@@ -16,7 +16,7 @@ import (
 type execArgs struct {
 	Command         string `json:"command"`
 	Stdin           string `json:"stdin,omitempty"`             // optional: piped to the command's stdin
-	Timeout         int    `json:"timeout,omitempty"`           // seconds, default 120
+	Timeout         int    `json:"timeout,omitempty"`           // seconds, default 300
 	Sandbox         bool   `json:"sandbox,omitempty"`           // force sandbox for this call
 	RunInBackground bool   `json:"run_in_background,omitempty"` // launch detached, return bash_id for bash_output / kill_shell
 }
@@ -81,7 +81,7 @@ func registerExecFull(r *Registry, sbCfg *SandboxConfig, envProvider SkillEnvPro
 			},
 			"timeout": map[string]interface{}{
 				"type":        "integer",
-				"description": "Timeout in seconds (default 120). Headless-browser workflows (camoufox-cli) need a longer ceiling for the first call — the daemon + browser cold-start can take 2-3 min when traffic is proxied; subsequent calls in the same session are sub-second.",
+				"description": "Timeout in seconds (default 300). Raise up to 600-900 for heavy rendering, video encoding, or package installs. Headless-browser workflows (camoufox-cli) need a longer ceiling for the first call — the daemon + browser cold-start can take 2-3 min when traffic is proxied; subsequent calls in the same session are sub-second.",
 			},
 			"sandbox": map[string]interface{}{
 				"type":        "boolean",
@@ -127,7 +127,7 @@ func makeExecToolFull(r *Registry, sbCfg *SandboxConfig, envProvider SkillEnvPro
 			}
 		}
 
-		timeout := 120
+		timeout := 300
 		if args.Timeout > 0 {
 			timeout = args.Timeout
 		}
@@ -332,7 +332,7 @@ func registerHostExec(r *Registry, envProvider SkillEnvProvider, skillDirs []str
 				},
 				"timeout": map[string]interface{}{
 					"type":        "integer",
-					"description": "Timeout in seconds (default 120). Headless-browser workflows (camoufox-cli) need a longer ceiling for the first call — the daemon + browser cold-start can take 2-3 min when traffic is proxied; subsequent calls in the same session are sub-second.",
+					"description": "Timeout in seconds (default 300). Raise up to 600-900 for heavy rendering, video encoding, or package installs. Headless-browser workflows (camoufox-cli) need a longer ceiling for the first call — the daemon + browser cold-start can take 2-3 min when traffic is proxied; subsequent calls in the same session are sub-second.",
 				},
 			},
 			"required": []string{"command"},
@@ -359,7 +359,7 @@ func registerHostExec(r *Registry, envProvider SkillEnvProvider, skillDirs []str
 					return "", fmt.Errorf("dangerous command blocked: %s", args.Command)
 				}
 			}
-			timeout := 120
+			timeout := 300
 			if args.Timeout > 0 {
 				timeout = args.Timeout
 			}
@@ -400,7 +400,7 @@ func registerSandboxedExec(r *Registry, ex sandbox.Executor) {
 			},
 			"timeout": map[string]interface{}{
 				"type":        "integer",
-				"description": "Timeout in seconds (default 120). Headless-browser workflows (camoufox-cli) need a longer ceiling for the first call — the daemon + browser cold-start can take 2-3 min when traffic is proxied; subsequent calls in the same session are sub-second.",
+				"description": "Timeout in seconds (default 300). Raise up to 600-900 for heavy rendering, video encoding, or package installs. Headless-browser workflows (camoufox-cli) need a longer ceiling for the first call — the daemon + browser cold-start can take 2-3 min when traffic is proxied; subsequent calls in the same session are sub-second.",
 			},
 			"run_in_background": map[string]interface{}{
 				"type":        "boolean",
@@ -432,7 +432,7 @@ func registerSandboxedExec(r *Registry, ex sandbox.Executor) {
 // optional path (makeExecToolFull, where the model opted in with
 // sandbox:true).
 func runSandboxedCommand(ctx context.Context, ex sandbox.Executor, args execArgs, envProvider SkillEnvProvider, skillDirs []string) (string, error) {
-	timeout := 120
+	timeout := 300
 	if args.Timeout > 0 {
 		timeout = args.Timeout
 	}

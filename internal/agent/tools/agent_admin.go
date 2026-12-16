@@ -417,16 +417,26 @@ func discoverAgentSkills(deps AgentAdminDeps, agentID string) []agentSkillInfo {
 	if root == "" {
 		return nil
 	}
+	dirRoot, err := os.OpenRoot(root)
+	if err != nil {
+		return nil
+	}
+	defer dirRoot.Close()
+
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return nil
 	}
 	out := make([]agentSkillInfo, 0, len(entries))
 	for _, e := range entries {
-		if !e.IsDir() {
+		if !e.IsDir() || e.Type()&os.ModeSymlink != 0 {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(root, e.Name(), "SKILL.md"))
+		rel := filepath.Join(e.Name(), "SKILL.md")
+		if err := rejectSymlinksInRoot(dirRoot, rel); err != nil {
+			continue
+		}
+		data, err := dirRoot.ReadFile(rel)
 		if err != nil {
 			continue
 		}

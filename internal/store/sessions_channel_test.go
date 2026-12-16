@@ -183,3 +183,49 @@ func TestSessionTripleBackfill(t *testing.T) {
 		t.Fatalf("backfilled active key = %q; want %q", got, "wechat_openid-XYZ")
 	}
 }
+
+func TestListSessionsExcludesChildAppUsers(t *testing.T) {
+	db := openTestDB(t)
+	defer db.Close()
+	ctx := context.Background()
+
+	for _, u := range []*UserRecord{
+		{ID: "u_owner", Username: "owner", Email: "o@example.com", Role: "user", Status: "active"},
+		{ID: "u_app", Username: "app_alice", Email: "u_app@app_user", Role: "app_user", Status: "active", OwnerUserID: "u_owner", ExternalID: "alice"},
+	} {
+		if err := db.CreateUser(ctx, u); err != nil {
+			t.Fatalf("create user %s: %v", u.ID, err)
+		}
+	}
+
+	if err := db.SaveSession(ctx, "u_owner", "agt_1", "s-owner-web", &SessionRecord{
+		Channel:  "web",
+		ChatID:   "s-owner-web",
+		Messages: []SessionMessage{{Role: "user", Content: "my chat"}},
+	}); err != nil {
+		t.Fatalf("save owner session: %v", err)
+	}
+	if err := db.SaveSession(ctx, "u_app", "agt_1", "s-app-api", &SessionRecord{
+		Channel:  "api",
+		ChatID:   "s-app-api",
+		Messages: []SessionMessage{{Role: "user", Content: "end user chat"}},
+	}); err != nil {
+		t.Fatalf("save app_user session: %v", err)
+	}
+
+	ownerSessions, err := db.ListSessions(ctx, "u_owner", "agt_1")
+	if err != nil {
+		t.Fatalf("list owner sessions: %v", err)
+	}
+	if len(ownerSessions) != 1 || ownerSessions[0].Key != "s-owner-web" {
+		t.Fatalf("owner sessions = %+v; want only s-owner-web", ownerSessions)
+	}
+
+	appSessions, err := db.ListSessions(ctx, "u_app", "agt_1")
+	if err != nil {
+		t.Fatalf("list app_user sessions: %v", err)
+	}
+	if len(appSessions) != 1 || appSessions[0].Key != "s-app-api" {
+		t.Fatalf("app_user sessions = %+v; want only s-app-api", appSessions)
+	}
+}

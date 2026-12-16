@@ -794,6 +794,33 @@ func readToolRow(ctx context.Context, st store.Store, ns, uid, aid string, dst a
 	return json.Unmarshal(blob, dst) == nil
 }
 
+func overlayAgentDefaults(dst *config.AgentDefaults, ovr config.AgentDefaults) {
+	if ovr.Model != "" {
+		dst.Model = ovr.Model
+	}
+	if ovr.MaxTokens > 0 {
+		dst.MaxTokens = ovr.MaxTokens
+	}
+	if ovr.Temperature > 0 {
+		dst.Temperature = ovr.Temperature
+	}
+	if ovr.MaxToolIterations > 0 {
+		dst.MaxToolIterations = ovr.MaxToolIterations
+	}
+	if ovr.MaxParallelToolCalls > 0 {
+		dst.MaxParallelToolCalls = ovr.MaxParallelToolCalls
+	}
+	if ovr.Thinking != "" {
+		dst.Thinking = ovr.Thinking
+	}
+	if ovr.PolicyPreset != "" {
+		dst.PolicyPreset = ovr.PolicyPreset
+	}
+	if ovr.PromptMode != "" {
+		dst.PromptMode = ovr.PromptMode
+	}
+}
+
 // loadUserSpace builds a UserSpace by:
 //  1. snapshotting the system config (system_settings + system providers/
 //     channels)
@@ -812,9 +839,38 @@ func loadUserSpace(ctx context.Context, userID string, mb *bus.MessageBus, st st
 	if st == nil {
 		return nil, fmt.Errorf("loadUserSpace: store required")
 	}
+	// An app_user belongs to a paying product account (OwnerUserID). Resolve
+	// the owner up front so the app_user's space inherits the account's
+	// user-scope providers and default agent settings (layer order:
+	// system → appOwner → appUser → agent), allowing private end-user agents
+	// to run on the product account's configured models out of the box.
+	appOwner, appExternalID := "", ""
+	if u, uerr := st.GetUser(ctx, userID); uerr == nil && u != nil && u.Role == users.RoleAppUser {
+		appOwner = u.OwnerUserID
+		appExternalID = u.ExternalID
+	}
+
 	cfg, err := assembleConfig(ctx, st, userID, "")
 	if err != nil {
 		return nil, fmt.Errorf("assemble config: %w", err)
+	}
+	if appOwner != "" {
+		if ownerProvs, perr := scope.UserScopeProviders(ctx, st, appOwner); perr == nil && len(ownerProvs) > 0 {
+			for k, v := range ownerProvs {
+				if cfg.Providers == nil {
+					cfg.Providers = make(map[string]config.ProviderConfig)
+				}
+				cfg.Providers[k] = v
+			}
+			// Re-apply any app_user-specific provider overrides on top.
+			if userProvs, uperr := scope.UserScopeProviders(ctx, st, userID); uperr == nil {
+				for k, v := range userProvs {
+					cfg.Providers[k] = v
+				}
+			}
+		}
+		overlayAgentDefaults(&cfg.Agents.Defaults, readUserScopeAgentDefaults(ctx, st, appOwner))
+		overlayAgentDefaults(&cfg.Agents.Defaults, readUserScopeAgentDefaults(ctx, st, userID))
 	}
 	config.LoadEnv().ApplyToConfig(cfg)
 	config.ApplyDefaults(cfg)
@@ -828,13 +884,6 @@ func loadUserSpace(ctx context.Context, userID string, mb *bus.MessageBus, st st
 	agentRecords, err := st.ListAgents(ctx, userID)
 	if err != nil {
 		return nil, fmt.Errorf("list agents: %w", err)
-	}
-	// An app_user space runs agents owned by the app (the api key's owner
-	// account); remember the owner so EnsureAgent treats them as owned.
-	appOwner, appExternalID := "", ""
-	if u, uerr := st.GetUser(ctx, userID); uerr == nil && u != nil && u.Role == users.RoleAppUser {
-		appOwner = u.OwnerUserID
-		appExternalID = u.ExternalID
 	}
 
 	// Public agents owned by other users are NOT loaded eagerly here —

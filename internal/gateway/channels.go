@@ -170,6 +170,7 @@ func registerTelegramChannels(chCfg config.ChannelConfig, mb *bus.MessageBus, ch
 		}
 		tg, err := channels.NewTelegram(chCfg.BotToken, "", mb)
 		if err != nil {
+			chanMgr.ReleaseTelegramToken(chCfg.BotToken)
 			return err
 		}
 		registerSingleton(chanMgr, tg, hot)
@@ -186,6 +187,7 @@ func registerTelegramChannels(chCfg config.ChannelConfig, mb *bus.MessageBus, ch
 		}
 		tg, err := channels.NewTelegram(token, accountID, mb)
 		if err != nil {
+			chanMgr.ReleaseTelegramToken(token)
 			return err
 		}
 		registerSingleton(chanMgr, tg, hot)
@@ -419,4 +421,3 @@ func purgeWeChatAccount(st store.Store, rowID, deadAccount string) error {
 	rec.Data = data
 	return st.SaveConfig(ctx, rec)
 }
-

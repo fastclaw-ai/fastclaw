@@ -72,9 +72,10 @@ func (s *Server) handleGetMyTools(w http.ResponseWriter, r *http.Request) {
 	var sysTools map[string]config.ToolCategoryCfg
 	_ = scope.SettingInto(ctx, s.dataStore, gateway.NSToolProviders, "", "", &sysProv)
 	_ = scope.SettingInto(ctx, s.dataStore, gateway.NSToolCategories, "", "", &sysTools)
+	sysModelProv, _ := scope.Providers(ctx, s.dataStore, "", "")
 	inherited := map[string]inheritedTool{}
 	for cat, c := range sysTools {
-		if chain := c.Chain(); len(chain) > 0 && chainUsable(cat, chain, sysProv) {
+		if chain := c.Chain(); len(chain) > 0 && chainUsable(cat, chain, sysProv, sysModelProv) {
 			inherited[cat] = inheritedTool{Chain: chain}
 		}
 	}
@@ -186,7 +187,7 @@ func readLayer(r *http.Request, st store.Store, ns, uid string, dst any) error {
 
 // chainUsable: one of the chain's providers has what it needs to run
 // (credentials, an endpoint, or none needed) and the chain isn't "none".
-func chainUsable(cat string, chain []string, providers map[string]config.ToolProviderCfg) bool {
+func chainUsable(cat string, chain []string, providers map[string]config.ToolProviderCfg, modelProviders map[string]config.ProviderConfig) bool {
 	reg := gateway.ToolProviderRegistry()
 	for _, ref := range chain {
 		name, _ := splitRef(ref)
@@ -203,6 +204,11 @@ func chainUsable(cat string, chain []string, providers map[string]config.ToolPro
 		pc := providers[name]
 		if pc.APIKey != "" || pc.Endpoint != "" || credentialFree(p) {
 			return true
+		}
+		if name == "grouter" {
+			if mp, ok := modelProviders["grouter"]; ok && strings.TrimSpace(mp.APIKey) != "" {
+				return true
+			}
 		}
 	}
 	return false

@@ -38,6 +38,7 @@ func (r *Registry) Fork() *Registry {
 		sandboxRequired:  r.sandboxRequired,
 		sandboxProvider:  r.sandboxProvider,
 		callerIsAdmin:    r.callerIsAdmin,
+		turnParams:       r.turnParams,
 		envProvider:      r.envProvider,
 		skillDirs:        r.skillDirs,
 		shellMgr:         r.shellMgr,

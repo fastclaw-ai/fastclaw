@@ -688,6 +688,7 @@ func (s *Server) invalidateScope(sc, scopeID string) {
 		return
 	}
 	type globalInvalidator interface{ ReloadAgents() error }
+	type accountInvalidator interface{ InvalidateAccount(string) }
 	type userInvalidator interface{ InvalidateUser(string) }
 	type agentInvalidator interface{ InvalidateAgent(string) }
 	switch sc {
@@ -696,7 +697,11 @@ func (s *Server) invalidateScope(sc, scopeID string) {
 			_ = r.ReloadAgents()
 		}
 	case scope.User:
-		if r, ok := s.userResolver.(userInvalidator); ok {
+		// User-scope providers/defaults are inherited by the account's
+		// app_user spaces as well, so drop both the account and its end users.
+		if r, ok := s.userResolver.(accountInvalidator); ok {
+			r.InvalidateAccount(scopeID)
+		} else if r, ok := s.userResolver.(userInvalidator); ok {
 			r.InvalidateUser(scopeID)
 		}
 	case scope.Agent:

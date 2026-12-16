@@ -78,13 +78,16 @@ func TestLLMRetryStopsWhenCallerCancels(t *testing.T) {
 
 func TestIsRetryableLLMError(t *testing.T) {
 	cases := map[string]bool{
-		"send request: net/http: timeout awaiting response headers": true,
-		"read stream: unexpected EOF":                                true,
-		"API error 429: rate limited":                                true,
-		"API error 502: bad gateway":                                 true,
-		"API error 400: invalid request":                             false,
-		"API error 401: unauthorized":                                false,
-		"API error 404: model not found":                             false,
+		"send request: net/http: timeout awaiting response headers":        true,
+		"read stream: unexpected EOF":                                       true,
+		"stream idle timeout after 3m0s: context deadline exceeded":         true,
+		"API stream error (overloaded_error): Overloaded":                   true,
+		"API stream error (invalid_request_error): bad tool_use_id":         false,
+		"API error 429: rate limited":                                       true,
+		"API error 502: bad gateway":                                        true,
+		"API error 400: invalid request":                                    false,
+		"API error 401: unauthorized":                                       false,
+		"API error 404: model not found":                                    false,
 	}
 	for msg, want := range cases {
 		if got := isRetryableLLMError(errors.New(msg)); got != want {

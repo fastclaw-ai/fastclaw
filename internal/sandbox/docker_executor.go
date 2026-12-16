@@ -93,6 +93,12 @@ func (d *DockerExecutor) Exec(ctx context.Context, command string, timeout time.
 	if execCtx.Err() == nil {
 		_, _ = d.sb.Exec(context.Background(),
 			fmt.Sprintf("rm -f %s", shellQuote(pgidFile)), "")
+	} else if err != nil && timeout > 0 && errors.Is(execCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+		return out, fmt.Errorf(
+			"command timed out after %s and its process group was killed. "+
+				"Partial output above (if any) is all it produced. "+
+				"Re-run with a larger `timeout` (e.g. 600) or split heavy rendering/builds into smaller steps",
+			timeout)
 	}
 	return out, err
 }
@@ -149,33 +155,47 @@ func (d *DockerExecutor) SnapshotWorkspace(ctx context.Context) (map[string][]by
 	if root == "" {
 		return nil, nil
 	}
+	wsRoot, err := os.OpenRoot(root)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer wsRoot.Close()
+
 	out := make(map[string][]byte)
-	err := filepath.WalkDir(root, func(p string, entry fs.DirEntry, walkErr error) error {
+	err = fs.WalkDir(wsRoot.FS(), ".", func(p string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			if errors.Is(walkErr, fs.ErrNotExist) {
-				return filepath.SkipAll
+				return fs.SkipAll
 			}
 			return walkErr
+		}
+		// Never follow symlinks created inside the RW-mounted /workspace;
+		// otherwise a container could `ln -s /etc/passwd /workspace/x` and
+		// exfiltrate host files on flush-on-evict.
+		if entry.Type()&fs.ModeSymlink != 0 {
+			return nil
 		}
 		if entry.IsDir() {
 			// Don't snapshot dependency / build trees back to the durable
 			// store on evict — a scaffolded node project's node_modules is
 			// tens of thousands of files. The dev server rebuilds them from
 			// the bind mount, so they never need durable persistence.
-			if p != root && workspace.IsBuildArtifactDir(entry.Name()) {
-				return filepath.SkipDir
+			if p != "." && workspace.IsBuildArtifactDir(entry.Name()) {
+				return fs.SkipDir
 			}
 			return nil
 		}
-		rel, err := filepath.Rel(root, p)
+		if !entry.Type().IsRegular() {
+			return nil
+		}
+		data, err := wsRoot.ReadFile(p)
 		if err != nil {
 			return err
 		}
-		data, err := os.ReadFile(p)
-		if err != nil {
-			return err
-		}
-		out[filepath.ToSlash(rel)] = data
+		out[p] = data
 		return nil
 	})
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {

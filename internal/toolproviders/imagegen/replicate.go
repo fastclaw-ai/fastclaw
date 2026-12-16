@@ -69,8 +69,10 @@ func (r *Replicate) Execute(ctx context.Context, req toolproviders.Request) (too
 		input["aspect_ratio"] = "3:4"
 	case a.Aspect == "landscape":
 		input["aspect_ratio"] = "4:3"
-	case a.Aspect != "":
+	case a.Aspect == "square":
 		input["aspect_ratio"] = "1:1"
+	case a.Aspect != "":
+		input["aspect_ratio"] = a.Aspect
 	}
 	buf, _ := json.Marshal(map[string]any{"input": input})
 

@@ -267,12 +267,13 @@ type apiError struct {
 // arguments and the "done" step its result, each cut to
 // maxToolDetailBytes, so a client can show what the step did.
 type chunkTool struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	Status    string `json:"status"`
-	Arguments string `json:"arguments,omitempty"`
-	Result    string `json:"result,omitempty"`
-	Truncated bool   `json:"truncated,omitempty"`
+	ID        string         `json:"id"`
+	Name      string         `json:"name"`
+	Status    string         `json:"status"`
+	Arguments string         `json:"arguments,omitempty"`
+	Result    string         `json:"result,omitempty"`
+	Truncated bool           `json:"truncated,omitempty"`
+	Metadata  map[string]any `json:"metadata,omitempty"`
 }
 
 // maxToolDetailBytes bounds a tool step's arguments or result on the
@@ -723,6 +724,9 @@ func (s *Server) streamResponseFromAgent(w http.ResponseWriter, r *http.Request,
 				step.Status = "done"
 				result, _ := evt.Data["result"].(string)
 				step.Result, step.Truncated = clipToolDetail(result)
+				if meta, ok := evt.Data["metadata"].(map[string]any); ok && len(meta) > 0 {
+					step.Metadata = meta
+				}
 			} else {
 				args, _ := evt.Data["arguments"].(string)
 				step.Arguments, step.Truncated = clipToolDetail(args)

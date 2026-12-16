@@ -63,14 +63,26 @@ type ProviderConfig struct {
 type Response struct {
 	Text string
 	Raw  any
+	// Model is the concrete upstream model id actually executed (e.g.
+	// "nano-banana-2"), when known. Surfaced to metering and tool results.
+	Model string
 	// Images (image_gen): the pictures themselves, so the tool can store
 	// them in the chat's workspace and hand the model a short path
 	// instead of a URL or base64 data.
 	Images []Image
+	// Videos (video_gen): generated video clips to store in the workspace.
+	Videos []Video
 }
 
 // Image is one generated picture: its bytes, or a URL to fetch them from.
 type Image struct {
+	URL         string
+	Data        []byte
+	ContentType string
+}
+
+// Video is one generated video clip: its bytes, or a URL to fetch it from.
+type Video struct {
 	URL         string
 	Data        []byte
 	ContentType string
@@ -231,7 +243,7 @@ func parseRef(ref string) (name, model string) {
 }
 
 func isEmpty(r Response) bool {
-	return strings.TrimSpace(r.Text) == "" && r.Raw == nil && len(r.Images) == 0
+	return strings.TrimSpace(r.Text) == "" && r.Raw == nil && len(r.Images) == 0 && len(r.Videos) == 0
 }
 
 // ---------- Error classification ----------

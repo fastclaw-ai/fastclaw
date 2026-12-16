@@ -14,6 +14,7 @@ import (
 // out here because those packages import this one.
 const (
 	categoryImageGen  = "image_gen"
+	categoryVideoGen  = "video_gen"
 	categoryTTS       = "tts"
 	categoryWebSearch = "web_search"
 	categoryWebFetch  = "web_fetch"
@@ -22,10 +23,16 @@ const (
 // authorizeCall asks the billing hook before a costly call (image_gen,
 // tts). A denial comes back as an error whose text is the hook's message.
 func authorizeCall(ctx context.Context, category, provider, model string, args map[string]any) error {
+	if override, _ := args["model"].(string); strings.TrimSpace(override) != "" {
+		model = strings.TrimSpace(override)
+	}
 	switch category {
 	case categoryImageGen:
 		return billing.AuthorizeTool(ctx, billing.KindImage, provider, model,
 			billing.Estimate{Units: float64(requestedImages(args)), Unit: "image"})
+	case categoryVideoGen:
+		return billing.AuthorizeTool(ctx, billing.KindVideo, provider, model,
+			billing.Estimate{Units: 1, Unit: "video"})
 	case categoryTTS:
 		return billing.AuthorizeTool(ctx, billing.KindTTS, provider, model,
 			billing.Estimate{Units: float64(ttsChars(args)), Unit: "char"})
@@ -35,6 +42,11 @@ func authorizeCall(ctx context.Context, category, provider, model string, args m
 
 // meterCall records one successful provider call.
 func meterCall(ctx context.Context, category, provider, model string, args map[string]any, resp Response) {
+	if strings.TrimSpace(resp.Model) != "" {
+		model = strings.TrimSpace(resp.Model)
+	} else if override, _ := args["model"].(string); strings.TrimSpace(override) != "" {
+		model = strings.TrimSpace(override)
+	}
 	ev := billing.Event{Provider: provider, Model: model}
 	switch category {
 	case categoryImageGen:
@@ -58,6 +70,33 @@ func meterCall(ctx context.Context, category, provider, model string, args map[s
 		}
 		if q, _ := args["quality"].(string); strings.TrimSpace(q) != "" {
 			detail["quality"] = strings.TrimSpace(q)
+		}
+		ev.Detail = detail
+	case categoryVideoGen:
+		n := len(resp.Videos)
+		if n == 0 {
+			n = 1
+		}
+		ev.Kind, ev.Units, ev.Unit = billing.KindVideo, float64(n), "video"
+		detail := map[string]any{}
+		if s, _ := args["aspect_ratio"].(string); strings.TrimSpace(s) != "" {
+			detail["aspect_ratio"] = strings.TrimSpace(s)
+		}
+		if s, _ := args["resolution"].(string); strings.TrimSpace(s) != "" {
+			detail["resolution"] = strings.TrimSpace(s)
+		}
+		switch d := args["duration"].(type) {
+		case float64:
+			if d > 0 {
+				detail["duration"] = int(d)
+			}
+		case int:
+			if d > 0 {
+				detail["duration"] = d
+			}
+		}
+		if refs, _ := args["image_urls"].([]string); len(refs) > 0 {
+			detail["image_to_video"] = true
 		}
 		ev.Detail = detail
 	case categoryTTS:

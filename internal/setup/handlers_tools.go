@@ -21,11 +21,12 @@ type categoryCatalog struct {
 }
 
 type providerCatalog struct {
-	Name      string   `json:"name"`         // "exa"
-	Label     string   `json:"label"`        // "Exa"
-	NeedsKey  bool     `json:"needsKey"`     // API key required?
-	NeedsURL  bool     `json:"needsUrl"`     // endpoint required (self-hosted)?
-	Models    []string `json:"models"`       // suggested "<provider>/<model>" suffixes
+	Name            string   `json:"name"`                      // "exa"
+	Label           string   `json:"label"`                     // "Exa"
+	NeedsKey        bool     `json:"needsKey"`                  // API key required?
+	NeedsURL        bool     `json:"needsUrl"`                  // endpoint configurable/required?
+	DefaultEndpoint string   `json:"defaultEndpoint,omitempty"` // default URL when endpoint is blank
+	Models          []string `json:"models"`                    // suggested "<provider>/<model>" suffixes
 }
 
 // builtinCatalog lists every tool category + provider pair that the binary
@@ -63,6 +64,7 @@ var builtinCatalog = []categoryCatalog{
 		Name:  "image_gen",
 		Label: "Image Generation",
 		Providers: []providerCatalog{
+			{Name: "grouter", Label: "gRouter", NeedsKey: true, NeedsURL: true, DefaultEndpoint: "https://api.grouter.ai/v1", Models: []string{"nano-banana-2", "nano-banana-pro", "gpt-image-2"}},
 			{Name: "openai", Label: "OpenAI", NeedsKey: true, Models: []string{"gpt-image-2.6-flare", "gpt-image-2.6-sunburst"}},
 			{Name: "replicate", Label: "Replicate", NeedsKey: true, Models: []string{"flux-schnell", "flux-dev", "flux-pro", "sdxl", "ideogram"}},
 			// fal takes any model path too (fal-ai/…); option edit_model
@@ -72,6 +74,14 @@ var builtinCatalog = []categoryCatalog{
 			// to the model at all. The model falls back to its own native
 			// image-generation capability if it has one.
 			{Name: "none", Label: "None (rely on model's native image gen)", Models: []string{"default"}},
+		},
+	},
+	{
+		Name:  "video_gen",
+		Label: "Video Generation",
+		Providers: []providerCatalog{
+			{Name: "grouter", Label: "gRouter", NeedsKey: true, NeedsURL: true, DefaultEndpoint: "https://api.grouter.ai/v1", Models: []string{"minimax-h3", "seedance-2.5"}},
+			{Name: "none", Label: "None (disable video generation)", Models: []string{"default"}},
 		},
 	},
 	{
