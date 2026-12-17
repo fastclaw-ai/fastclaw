@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 )
 
 // HTTPClient implements the MCP client for HTTP (Streamable HTTP) servers.
@@ -25,8 +26,10 @@ func NewHTTPClient(url string, headers map[string]string) *HTTPClient {
 	return &HTTPClient{
 		url:     url,
 		headers: expandHeaders(headers),
-		client:  &http.Client{},
-		nextID:  1,
+		// A server that accepts the request and never answers must not
+		// block the caller (mcp.NewManager builds user spaces).
+		client: &http.Client{Timeout: 30 * time.Second},
+		nextID: 1,
 	}
 }
 
@@ -99,11 +102,50 @@ func (c *HTTPClient) sendRequest(method string, params interface{}) (*jsonRPCRes
 
 // Connect initializes the connection with the MCP server.
 func (c *HTTPClient) Connect() error {
-	_, err := c.sendRequest("initialize", initializeParams{
+	if _, err := c.sendRequest("initialize", initializeParams{
 		ProtocolVersion: "2024-11-05",
 		ClientInfo:      clientInfo{Name: "fastclaw", Version: "0.1.0"},
+	}); err != nil {
+		return err
+	}
+	// The spec requires this notification once initialization completes;
+	// strict servers (e.g. FastMCP) reject tools/list before it arrives.
+	return c.sendNotification("notifications/initialized", nil)
+}
+
+// sendNotification POSTs a JSON-RPC notification. Streamable HTTP servers
+// answer notifications with 202 Accepted (some with 200 and no body).
+func (c *HTTPClient) sendNotification(method string, params interface{}) error {
+	body, err := json.Marshal(jsonRPCNotification{
+		JSONRPC: "2.0",
+		Method:  method,
+		Params:  params,
 	})
-	return err
+	if err != nil {
+		return fmt.Errorf("marshal notification: %w", err)
+	}
+
+	httpReq, err := http.NewRequest("POST", c.url, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("create notification request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "application/json, text/event-stream")
+	for k, v := range c.headers {
+		httpReq.Header.Set(k, v)
+	}
+
+	resp, err := c.client.Do(httpReq)
+	if err != nil {
+		return fmt.Errorf("send notification: %w", err)
+	}
+	defer resp.Body.Close()
+	respBody, _ := io.ReadAll(resp.Body)
+
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(respBody))
+	}
+	return nil
 }
 
 // ListTools returns the list of tools available on the MCP server.
