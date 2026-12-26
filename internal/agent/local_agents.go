@@ -192,6 +192,14 @@ func (a *Agent) mountComputerTools(ctx context.Context, svc tools.LocalAgentRunn
 // to it). The workspace store first (attachments and files the sandbox
 // made are there), then the host workspace dir.
 func (a *Agent) loadSessionFile(ctx context.Context, sessionID, projectID, p string) (agl.ToolFile, error) {
+	return a.loadSessionFileLimit(ctx, sessionID, projectID, p, agl.MaxFetchBytes)
+}
+
+func (a *Agent) loadVideoSessionFile(ctx context.Context, sessionID, projectID, p string) (agl.ToolFile, error) {
+	return a.loadSessionFileLimit(ctx, sessionID, projectID, p, 100<<20)
+}
+
+func (a *Agent) loadSessionFileLimit(ctx context.Context, sessionID, projectID, p string, maxBytes int64) (agl.ToolFile, error) {
 	rel, ok := workspaceRel(p)
 	if !ok {
 		return agl.ToolFile{}, errors.New("not a file in /workspace")
@@ -199,32 +207,32 @@ func (a *Agent) loadSessionFile(ctx context.Context, sessionID, projectID, p str
 	if a.workspaceStore != nil {
 		if rc, err := a.workspaceStore.Get(ctx, a.agentID, projectID, sessionID, rel); err == nil {
 			defer rc.Close()
-			data, err := io.ReadAll(io.LimitReader(rc, agl.MaxFetchBytes+1))
+			data, err := io.ReadAll(io.LimitReader(rc, maxBytes+1))
 			if err != nil {
 				return agl.ToolFile{}, err
 			}
-			return sessionFile(rel, data)
+			return sessionFileLimit(rel, data, maxBytes)
 		}
 	}
 	if a.workspacePath != "" {
 		full := filepath.Join(a.workspacePath, filepath.FromSlash(rel))
 		if info, err := os.Stat(full); err == nil && info.Mode().IsRegular() {
-			if info.Size() > agl.MaxFetchBytes {
-				return agl.ToolFile{}, fmt.Errorf("larger than %d MB", agl.MaxFetchBytes>>20)
+			if info.Size() > maxBytes {
+				return agl.ToolFile{}, fmt.Errorf("larger than %d MB", maxBytes>>20)
 			}
 			data, err := os.ReadFile(full)
 			if err != nil {
 				return agl.ToolFile{}, err
 			}
-			return sessionFile(rel, data)
+			return sessionFileLimit(rel, data, maxBytes)
 		}
 	}
 	return agl.ToolFile{}, errors.New("no such file")
 }
 
-func sessionFile(rel string, data []byte) (agl.ToolFile, error) {
-	if len(data) > agl.MaxFetchBytes {
-		return agl.ToolFile{}, fmt.Errorf("larger than %d MB", agl.MaxFetchBytes>>20)
+func sessionFileLimit(rel string, data []byte, maxBytes int64) (agl.ToolFile, error) {
+	if int64(len(data)) > maxBytes {
+		return agl.ToolFile{}, fmt.Errorf("larger than %d MB", maxBytes>>20)
 	}
 	if len(data) == 0 {
 		return agl.ToolFile{}, errors.New("empty file")

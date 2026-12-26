@@ -697,6 +697,42 @@ func TestChatReturnsProducedFiles(t *testing.T) {
 			t.Fatalf("path traversal %s: %d", p, code)
 		}
 	}
+
+	// Listing the conversation workspace returns all files (skipping
+	// build-artifact dirs) and enforces the same end-user isolation.
+	_ = h.ws.Put(ctx, id, "", session, "app/package.json", bytes.NewReader([]byte(`{"name":"todo"}`)), 15, "application/json")
+	_ = h.ws.Put(ctx, id, "", session, "app/node_modules/pkg/index.js", bytes.NewReader([]byte("x")), 1, "text/javascript")
+	listPath := "/v1/agents/" + id + "/sessions/snapok:edit:1/files"
+	if code, body := get(listPath, "X-Fastclaw-End-User", "alice"); code != http.StatusOK {
+		t.Fatalf("list as alice: %d %s", code, body)
+	} else {
+		var parsed struct {
+			Files     []sessionFileEntry `json:"files"`
+			Truncated bool               `json:"truncated"`
+		}
+		if err := json.Unmarshal([]byte(body), &parsed); err != nil {
+			t.Fatalf("decode list response: %v (%s)", err, body)
+		}
+		if parsed.Truncated {
+			t.Fatalf("expected truncated=false, got true")
+		}
+		var gotPaths []string
+		for _, f := range parsed.Files {
+			gotPaths = append(gotPaths, f.Path)
+		}
+		wantPaths := []string{"app/package.json", "out/edited.png"}
+		if strings.Join(gotPaths, ",") != strings.Join(wantPaths, ",") {
+			t.Fatalf("listed paths = %v, want %v", gotPaths, wantPaths)
+		}
+	}
+	for name, hdr := range map[string][]string{
+		"another end-user":  {"X-Fastclaw-End-User", "bob"},
+		"the app namespace": {},
+	} {
+		if code, _ := get(listPath, hdr...); code != http.StatusNotFound {
+			t.Fatalf("list as %s: %d, want 404", name, code)
+		}
+	}
 }
 
 func TestStreamedChatReturnsFilesOnFinalChunk(t *testing.T) {

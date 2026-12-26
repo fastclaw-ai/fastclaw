@@ -2,21 +2,25 @@ package tools
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"path"
 	"strings"
 	"time"
 
+	"github.com/fastclaw-ai/fastclaw/internal/agl"
 	"github.com/fastclaw-ai/fastclaw/internal/billing"
 	"github.com/fastclaw-ai/fastclaw/internal/toolproviders"
 )
 
 const (
-	maxVideoBytes   = 100 << 20
-	maxVideoRefs    = 2
-	videoFetchLimit = 120 * time.Second
+	maxVideoBytes    = 100 << 20
+	maxVideoRefs     = 2
+	maxVideoClipRefs = 2
+	videoFetchLimit  = 120 * time.Second
 )
 
 var videoHTTP = &http.Client{
@@ -57,8 +61,12 @@ func RegisterVideoGenChain(r *Registry, chain *toolproviders.Chain, files *Image
 		"duration":     map[string]any{"type": "integer", "description": "Optional clip length in seconds (e.g. 5 or 10)."},
 	}
 	if files != nil && files.Load != nil {
-		desc = append(desc, "To animate a photo the user sent (image-to-video), pass its /workspace path in \"images\" (1 image for start frame, or 2 for start + end frame).")
+		desc = append(desc,
+			"To animate a photo the user sent (image-to-video), pass its /workspace path in \"images\" (1 image for start frame, or 2 for start + end frame).",
+			"To edit, modify, restyle, or extend a previously generated or attached video (reference-to-video), pass its /workspace path in \"videos\" (e.g. [\"/workspace/video-20261222-113838-1.mp4\"]). You can combine \"videos\" with \"images\" when keeping both the clip and a reference image.",
+		)
 		props["images"] = filesSchema(fmt.Sprintf(`Reference images from this chat, by workspace path, e.g. ["/workspace/image_3jk7l_0.jpg"] (at most %d).`, maxVideoRefs))
+		props["videos"] = filesSchema(fmt.Sprintf(`Reference videos from this chat, by workspace path, e.g. ["/workspace/video-20261222-113838-1.mp4"] (at most %d).`, maxVideoClipRefs))
 	}
 	r.Register("video_gen", strings.Join(desc, "\n"), map[string]any{
 		"type":       "object",
@@ -71,6 +79,9 @@ func RegisterVideoGenChain(r *Registry, chain *toolproviders.Chain, files *Image
 		}
 		turn := r.forContext(ctx)
 		if err := attachRefsLimit(ctx, files, turn, args, maxVideoRefs); err != nil {
+			return "", err
+		}
+		if err := attachVideoRefsLimit(ctx, files, turn, args, maxVideoClipRefs); err != nil {
 			return "", err
 		}
 		applyVideoTurnParams(turn, args)
@@ -86,6 +97,52 @@ func RegisterVideoGenChain(r *Registry, chain *toolproviders.Chain, files *Image
 		}
 		return storeVideos(ctx, files, turn, resp.Videos, resp.Model)
 	})
+}
+
+func attachVideoRefsLimit(ctx context.Context, files *ImageFiles, turn *Registry, args map[string]any, limit int) error {
+	raw, _ := args["videos"].([]any)
+	delete(args, "videos")
+	if len(raw) == 0 {
+		return nil
+	}
+	if files == nil || files.Load == nil {
+		return &agl.ToolError{Msg: "Reference videos can't be used in this chat."}
+	}
+	if len(raw) > limit {
+		return &agl.ToolError{Msg: fmt.Sprintf("At most %d reference videos.", limit)}
+	}
+	urls := make([]string, 0, len(raw))
+	for _, v := range raw {
+		p, _ := v.(string)
+		f, err := files.Load(ctx, turn.SessionID(), turn.ProjectID(), p)
+		if err != nil {
+			return &agl.ToolError{Msg: fmt.Sprintf("Could not read %s from the workspace: %v. Use the exact /workspace path of the video.", p, err)}
+		}
+		ct := detectVideoContentType(p, f.Bytes)
+		if ct == "" {
+			return &agl.ToolError{Msg: p + " is not a video."}
+		}
+		urls = append(urls, "data:"+ct+";base64,"+base64.StdEncoding.EncodeToString(f.Bytes))
+	}
+	args["video_urls"] = urls
+	return nil
+}
+
+func detectVideoContentType(p string, data []byte) string {
+	ct := http.DetectContentType(data)
+	if strings.HasPrefix(ct, "video/") {
+		return ct
+	}
+	switch strings.ToLower(path.Ext(p)) {
+	case ".mp4", ".m4v":
+		return "video/mp4"
+	case ".webm":
+		return "video/webm"
+	case ".mov":
+		return "video/quicktime"
+	default:
+		return ""
+	}
 }
 
 func applyVideoTurnParams(turn *Registry, args map[string]any) {

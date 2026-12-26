@@ -3,6 +3,7 @@ package sandbox
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"strings"
@@ -490,6 +491,75 @@ func (l *lazyExecutor) Close() error { return nil }
 // executor — the answer is static for the pool's lifetime.
 func (l *lazyExecutor) Backend() string { return l.pool.inner.Backend() }
 
+// ExposePort implements PortExposer by forwarding to the materialized inner
+// executor (E2B, BoxLite, etc.).
+func (l *lazyExecutor) ExposePort(ctx context.Context, port int) (string, error) {
+	l.pool.beginOp(l.scope)
+	defer l.pool.endOp(l.scope)
+	ex, err := l.pool.getInner(ctx, l.scope)
+	if err != nil {
+		return "", err
+	}
+	exposer, ok := ex.(PortExposer)
+	if !ok {
+		return "", fmt.Errorf("sandbox backend %q can't expose preview ports", l.Backend())
+	}
+	return exposer.ExposePort(ctx, port)
+}
+
+// ProvisionDir implements TemplateProvisioner by forwarding to the materialized
+// inner executor when supported.
+func (l *lazyExecutor) ProvisionDir(ctx context.Context, localDir, destDir string) error {
+	l.pool.beginOp(l.scope)
+	defer l.pool.endOp(l.scope)
+	ex, err := l.pool.getInner(ctx, l.scope)
+	if err != nil {
+		return err
+	}
+	tp, ok := ex.(TemplateProvisioner)
+	if !ok {
+		return nil
+	}
+	return tp.ProvisionDir(ctx, localDir, destDir)
+}
+
+type leasedPTYSession struct {
+	PTYSession
+	pool  *LifecyclePool
+	scope sandboxScope
+	once  sync.Once
+}
+
+func (s *leasedPTYSession) Close() error {
+	err := s.PTYSession.Close()
+	s.once.Do(func() {
+		s.pool.endOp(s.scope)
+	})
+	return err
+}
+
+// SpawnPTY implements PTYSpawner by forwarding to the materialized inner
+// executor and keeping the scope lease active until the PTY closes.
+func (l *lazyExecutor) SpawnPTY(ctx context.Context, cols, rows int) (PTYSession, error) {
+	l.pool.beginOp(l.scope)
+	ex, err := l.pool.getInner(ctx, l.scope)
+	if err != nil {
+		l.pool.endOp(l.scope)
+		return nil, err
+	}
+	spawner, ok := ex.(PTYSpawner)
+	if !ok {
+		l.pool.endOp(l.scope)
+		return nil, fmt.Errorf("sandbox backend %q does not support interactive PTY", l.Backend())
+	}
+	sess, err := spawner.SpawnPTY(ctx, cols, rows)
+	if err != nil {
+		l.pool.endOp(l.scope)
+		return nil, err
+	}
+	return &leasedPTYSession{PTYSession: sess, pool: l.pool, scope: l.scope}, nil
+}
+
 // Backend on LifecyclePool delegates to the wrapped inner pool. Mirrors
 // the per-executor Backend so callers can ask "which provider is this?"
 // at any layer of the wrapper stack.
@@ -497,6 +567,9 @@ func (p *LifecyclePool) Backend() string { return p.inner.Backend() }
 
 // Ensure interfaces are satisfied.
 var (
-	_ Executor     = (*lazyExecutor)(nil)
-	_ ExecutorPool = (*LifecyclePool)(nil)
+	_ Executor            = (*lazyExecutor)(nil)
+	_ PortExposer         = (*lazyExecutor)(nil)
+	_ TemplateProvisioner = (*lazyExecutor)(nil)
+	_ PTYSpawner          = (*lazyExecutor)(nil)
+	_ ExecutorPool        = (*LifecyclePool)(nil)
 )

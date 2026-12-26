@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -316,10 +317,15 @@ func runGateway(port int) error {
 		// agent's pooled executor on non-docker backends (e2b/boxlite);
 		// docker keeps its dedicated-container path. Pool is nil when
 		// sandboxing is disabled, which keeps the docker path.
+		sandboxPool := gw.SandboxPool()
+		sandboxBackend := env.Sandbox.Backend
+		if sandboxPool != nil && sandboxPool.Backend() != "" {
+			sandboxBackend = sandboxPool.Backend()
+		}
 		rtMgr := coderuntime.NewManager(
 			gw.Store(), home, env.Sandbox.Image,
 			&sandbox.Policy{}, os.Getenv("FASTCLAW_PREVIEW_BASE"),
-			env.Sandbox.Backend, gw.SandboxPool())
+			sandboxBackend, sandboxPool)
 		rtMgr.RegisterTemplate("shipany-tanstack", coderuntime.TemplateSpec{
 			DevPort: 3000,
 			// Default scaffold, validated end-to-end against
@@ -339,6 +345,7 @@ func runGateway(port int) error {
 				"set -e; if [ -d /template ]; then tar -C /template "+
 					"--exclude=node_modules --exclude=.git --exclude=.output --exclude=dist "+
 					"-cf - . | tar -C /workspace -xf -; fi; cd /workspace; "+
+					"[ -f /workspace/package.json ] || { echo 'No package.json in /workspace (template directory /template is not mounted)' >&2; exit 1; }; "+
 					"command -v pnpm >/dev/null 2>&1 || npm i -g pnpm; "+
 					// Point pnpm at the shared store volume so installs after the
 					// first reuse downloaded packages instead of re-fetching.
@@ -411,10 +418,23 @@ func runGateway(port int) error {
 					"npm run dev -- --host 0.0.0.0 --port 5173"),
 		})
 		webSrv.SetRuntimeManager(rtMgr) // HTTP /runtime endpoints
+		apiSrv.SetRuntimeManager(rtMgr) // /v1 projects + runtime endpoints
 		gw.SetProjectRuntime(rtMgr)     // agent preview tools
+		idleTTL := 20 * time.Minute
+		if raw := strings.TrimSpace(os.Getenv("FASTCLAW_RUNTIME_IDLE_TTL")); raw != "" {
+			if raw == "0" || strings.EqualFold(raw, "off") {
+				idleTTL = 0
+			} else if d, perr := time.ParseDuration(raw); perr == nil {
+				idleTTL = d
+			}
+		}
+		if idleTTL > 0 {
+			rtMgr.StartIdleSweeper(context.Background(), idleTTL)
+		}
 		slog.Info("project runtime enabled",
 			"previewBase", os.Getenv("FASTCLAW_PREVIEW_BASE"),
-			"templateDir", os.Getenv("FASTCLAW_SHIPANY_TEMPLATE_DIR"))
+			"templateDir", os.Getenv("FASTCLAW_SHIPANY_TEMPLATE_DIR"),
+			"idleTTL", idleTTL)
 	}
 
 	bindMode := gwCfg.Bind

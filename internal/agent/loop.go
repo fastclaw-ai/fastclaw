@@ -204,6 +204,15 @@ func (a *Agent) SetSandboxPool(p sandbox.ExecutorPool) {
 	}
 }
 
+// SandboxExecutor returns the session-scoped sandbox Executor when a sandbox
+// pool is attached to this agent (nil when no sandbox pool is configured).
+func (a *Agent) SandboxExecutor(ctx context.Context, projectID, sessionID string) (sandbox.Executor, error) {
+	if a.sandboxPool == nil {
+		return nil, nil
+	}
+	return a.sandboxPool.Get(ctx, a.name, projectID, sessionID)
+}
+
 // bindSession wires per-turn session state into the tool registry: the
 // session-scoped sandbox executor (when a pool is configured), the
 // sessionID workspace.Store calls use to namespace artifacts, and the
@@ -227,9 +236,9 @@ func (a *Agent) bindSession(ctx context.Context, channel, accountID, sessionID, 
 	// called start_app_preview. EffectiveUserID is the owner here
 	// (chatter is bound later), which is correct for the web-direct case.
 	a.registry.SetCodingSubdir("")
-	if a.projectRuntime != nil {
+	if a.projectRuntime != nil && !a.projectRuntime.UsesPool() {
 		if uid := a.registry.EffectiveUserID(); uid != "" {
-			if _, err := a.projectRuntime.Get(ctx, uid, a.name, projectID, sessionID); err == nil {
+			if rec, err := a.projectRuntime.Get(ctx, uid, a.name, projectID, sessionID); err == nil && !strings.HasPrefix(rec.TemplateRef, "workspace") {
 				a.registry.SetCodingSubdir(coderuntime.AppSubdir)
 			}
 		}
@@ -1071,7 +1080,7 @@ func (a *Agent) RegisterImageGenChain(chain *toolproviders.Chain) {
 func (a *Agent) RegisterVideoGenChain(chain *toolproviders.Chain) {
 	tools.RegisterVideoGenChain(a.registry, chain, &tools.ImageFiles{
 		Save: a.writeSessionFileBytes,
-		Load: a.loadSessionFile,
+		Load: a.loadVideoSessionFile,
 	})
 }
 

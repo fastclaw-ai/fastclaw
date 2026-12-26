@@ -100,6 +100,21 @@ type PortExposer interface {
 	ExposePort(ctx context.Context, port int) (string, error)
 }
 
+// PTYSession is an interactive pseudo-terminal attached to a running shell
+// inside a sandbox. Closing the session terminates or detaches the shell.
+type PTYSession interface {
+	Read(p []byte) (int, error)
+	Write(p []byte) (int, error)
+	Resize(cols, rows int) error
+	Close() error
+}
+
+// PTYSpawner is an optional Executor capability for backends that can open
+// an interactive PTY session inside the sandbox (e.g. BoxLite attach WS).
+type PTYSpawner interface {
+	SpawnPTY(ctx context.Context, cols, rows int) (PTYSession, error)
+}
+
 // TemplateProvisioner is an optional Executor capability: copy a local
 // directory tree into the sandbox at destDir. Used to seed a coding
 // template (e.g. shipany-tanstack) when the backend has no host bind

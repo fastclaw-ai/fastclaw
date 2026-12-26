@@ -749,6 +749,167 @@ func (e *BoxliteExecutor) attachWebsocketURL(execID string) (string, error) {
 	return u.String(), nil
 }
 
+type boxlitePTYSession struct {
+	conn    *websocket.Conn
+	writeMu sync.Mutex
+	buf     []byte
+	closed  bool
+	closeMu sync.Mutex
+}
+
+func (s *boxlitePTYSession) Read(p []byte) (int, error) {
+	if len(s.buf) > 0 {
+		n := copy(p, s.buf)
+		s.buf = s.buf[n:]
+		return n, nil
+	}
+	for {
+		msgType, data, err := s.conn.ReadMessage()
+		if err != nil {
+			if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
+				return 0, io.EOF
+			}
+			return 0, err
+		}
+		switch msgType {
+		case websocket.BinaryMessage:
+			if len(data) <= 1 {
+				continue
+			}
+			payload := data[1:]
+			n := copy(p, payload)
+			if n < len(payload) {
+				s.buf = append(s.buf[:0], payload[n:]...)
+			}
+			return n, nil
+		case websocket.TextMessage:
+			var ctrl struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(data, &ctrl) == nil && ctrl.Type == "exit" {
+				return 0, io.EOF
+			}
+		}
+	}
+}
+
+func (s *boxlitePTYSession) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	frame := make([]byte, 1+len(p))
+	frame[0] = 0x00 // stdin channel
+	copy(frame[1:], p)
+	s.writeMu.Lock()
+	err := s.conn.WriteMessage(websocket.BinaryMessage, frame)
+	s.writeMu.Unlock()
+	if err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (s *boxlitePTYSession) Resize(cols, rows int) error {
+	if cols <= 0 || rows <= 0 {
+		return nil
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"type": "resize",
+		"cols": cols,
+		"rows": rows,
+	})
+	s.writeMu.Lock()
+	err := s.conn.WriteMessage(websocket.TextMessage, payload)
+	s.writeMu.Unlock()
+	return err
+}
+
+func (s *boxlitePTYSession) Close() error {
+	s.closeMu.Lock()
+	if s.closed {
+		s.closeMu.Unlock()
+		return nil
+	}
+	s.closed = true
+	s.closeMu.Unlock()
+	s.writeMu.Lock()
+	_ = s.conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
+	s.writeMu.Unlock()
+	return s.conn.Close()
+}
+
+// SpawnPTY starts an interactive TTY shell inside the BoxLite microVM and
+// returns a bidirectional PTYSession backed by the attach WebSocket.
+func (e *BoxliteExecutor) SpawnPTY(ctx context.Context, cols, rows int) (PTYSession, error) {
+	if cols <= 0 {
+		cols = 80
+	}
+	if rows <= 0 {
+		rows = 24
+	}
+	body, _ := json.Marshal(map[string]any{
+		"command":         "/bin/sh",
+		"args":            []string{"-c", "cd /workspace 2>/dev/null; exec ${SHELL:-/bin/bash} -i 2>/dev/null || exec /bin/sh -i"},
+		"tty":             true,
+		"working_dir":     "/workspace",
+		"timeout_seconds": 3600,
+		"env": map[string]string{
+			"TERM":    "xterm-256color",
+			"COLUMNS": fmt.Sprintf("%d", cols),
+			"LINES":   fmt.Sprintf("%d", rows),
+		},
+	})
+	startCtx, cancelStart := context.WithTimeout(ctx, 30*time.Second)
+	defer cancelStart()
+	req, err := http.NewRequestWithContext(startCtx, "POST", e.prefixPath("/boxes/"+e.boxID+"/exec"), bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	auth, err := e.authHeader(ctx)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", auth)
+	resp, err := e.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("boxlite pty start: %w", err)
+	}
+	defer resp.Body.Close()
+	respBody, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("boxlite pty start HTTP %d: %s", resp.StatusCode, string(respBody))
+	}
+	var ex struct {
+		ExecutionID string `json:"execution_id"`
+	}
+	if err := json.Unmarshal(respBody, &ex); err != nil || ex.ExecutionID == "" {
+		return nil, fmt.Errorf("boxlite pty start: invalid execution_id: %s", string(respBody))
+	}
+	wsURL, err := e.attachWebsocketURL(ex.ExecutionID)
+	if err != nil {
+		return nil, err
+	}
+	hdr := http.Header{}
+	hdr.Set("Authorization", auth)
+	dialCtx, cancelDial := context.WithTimeout(ctx, 20*time.Second)
+	defer cancelDial()
+	conn, dialResp, err := websocket.DefaultDialer.DialContext(dialCtx, wsURL, hdr)
+	if err != nil {
+		status := 0
+		if dialResp != nil {
+			status = dialResp.StatusCode
+			dialResp.Body.Close()
+		}
+		return nil, fmt.Errorf("boxlite pty attach HTTP %d: %w", status, err)
+	}
+	sess := &boxlitePTYSession{conn: conn}
+	_ = sess.Resize(cols, rows)
+	return sess, nil
+}
+
+var _ PTYSpawner = (*BoxliteExecutor)(nil)
+
 func (e *BoxliteExecutor) ReadFile(ctx context.Context, path string) (string, error) {
 	return e.Exec(ctx, fmt.Sprintf("cat %s", shellQuote(path)), 30*time.Second)
 }
@@ -799,6 +960,204 @@ func (e *BoxliteExecutor) ListDir(ctx context.Context, path string) (string, err
 // Backend returns "boxlite" — used by the per-exec log line so operators
 // can confirm at a glance which provider handled a given tool call.
 func (e *BoxliteExecutor) Backend() string { return "boxlite" }
+
+// ExposePort implements PortExposer. BoxLite Cloud disables inbound traffic
+// to boxes by default and serves public port previews over a per-port tunnel:
+//   1. PUT  /{prefix}/boxes/{id}/network/inbound  {"mode":"enabled"}
+//   2. POST /{prefix}/boxes/{id}/network/tunnel?port=<port>  → {"uri":"https://..."}
+// Operators running a self-hosted BoxLite server or custom proxy domain can
+// override the fallback URL pattern with FASTCLAW_BOXLITE_PREVIEW_BASE
+// (supporting {port} and {box}).
+func (e *BoxliteExecutor) ExposePort(ctx context.Context, port int) (string, error) {
+	e.mu.Lock()
+	boxID := e.boxID
+	e.mu.Unlock()
+	if boxID == "" {
+		return "", fmt.Errorf("boxlite: box not created")
+	}
+	if port <= 0 {
+		return "", fmt.Errorf("boxlite: invalid port %d", port)
+	}
+	if e.baseURL != "" && e.client != nil {
+		if err := e.enableInbound(ctx, boxID); err != nil {
+			slog.Warn("boxlite enable inbound failed", "boxID", boxID, "error", err)
+		}
+		if uri, err := e.createTunnel(ctx, boxID, port); err != nil {
+			slog.Warn("boxlite create tunnel failed", "boxID", boxID, "port", port, "error", err)
+		} else if uri != "" {
+			return uri, nil
+		}
+	}
+	if tmpl := strings.TrimSpace(os.Getenv("FASTCLAW_BOXLITE_PREVIEW_BASE")); tmpl != "" {
+		u := strings.ReplaceAll(tmpl, "{port}", fmt.Sprintf("%d", port))
+		u = strings.ReplaceAll(u, "{box}", boxID)
+		return u, nil
+	}
+	return fmt.Sprintf("https://%d-%s.proxy.boxlite.ai", port, boxID), nil
+}
+
+// createTunnel opens a public BoxLite Cloud preview tunnel for the given guest
+// port and returns the tunnel URI (e.g. https://3000-d-<hex>.proxy.boxlite.ai).
+func (e *BoxliteExecutor) createTunnel(ctx context.Context, boxID string, port int) (string, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	u := fmt.Sprintf("%s?port=%d", e.prefixPath("/boxes/"+boxID+"/network/tunnel"), port)
+	req, err := http.NewRequestWithContext(reqCtx, "POST", u, bytes.NewReader([]byte("{}")))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	auth, err := e.authHeader(reqCtx)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", auth)
+	resp, err := e.client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+		return "", nil
+	}
+	respBody, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode >= 300 {
+		return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
+	var out struct {
+		URI string `json:"uri"`
+		URL string `json:"url"`
+	}
+	if err := json.Unmarshal(respBody, &out); err != nil {
+		return "", err
+	}
+	if out.URI != "" {
+		return out.URI, nil
+	}
+	return out.URL, nil
+}
+
+// enableInbound turns on BoxLite Cloud inbound proxy access for a box so
+// https://<port>-<boxID>.proxy.boxlite.ai forwards traffic instead of 403.
+func (e *BoxliteExecutor) enableInbound(ctx context.Context, boxID string) error {
+	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	body, _ := json.Marshal(map[string]any{"mode": "enabled"})
+	req, err := http.NewRequestWithContext(reqCtx, "PUT", e.prefixPath("/boxes/"+boxID+"/network/inbound"), bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	auth, err := e.authHeader(reqCtx)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", auth)
+	resp, err := e.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+		// Older/self-hosted BoxLite servers may not expose this endpoint.
+		return nil
+	}
+	if resp.StatusCode >= 300 {
+		respBody, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
+	return nil
+}
+
+// ProvisionDir implements TemplateProvisioner: tar localDir (skipping
+// host-specific/heavy build trees) and upload it via BoxLite's Files API
+// into destDir (e.g. /template) directly on rootfs.
+func (e *BoxliteExecutor) ProvisionDir(ctx context.Context, localDir, destDir string) error {
+	e.mu.Lock()
+	boxID := e.boxID
+	e.mu.Unlock()
+	if boxID == "" {
+		return fmt.Errorf("boxlite: box not created")
+	}
+	root := filepath.Clean(localDir)
+	prefix := strings.Trim(strings.TrimSpace(destDir), "/")
+	if prefix == "" {
+		prefix = "template"
+	}
+	skip := map[string]bool{
+		"node_modules": true,
+		".git":         true,
+		".output":      true,
+		"dist":         true,
+		".next":        true,
+	}
+	bundle := newPlainTarBundle()
+	if err := bundle.ensureDir(prefix + "/"); err != nil {
+		return fmt.Errorf("boxlite provision ensure dir: %w", err)
+	}
+	walkErr := filepath.Walk(root, func(p string, fi os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, rerr := filepath.Rel(root, p)
+		if rerr != nil {
+			return rerr
+		}
+		if rel == "." {
+			return nil
+		}
+		relSlash := filepath.ToSlash(rel)
+		top := strings.SplitN(relSlash, "/", 2)[0]
+		if skip[top] {
+			if fi.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if fi.IsDir() {
+			return bundle.ensureDir(prefix + "/" + relSlash + "/")
+		}
+		if !fi.Mode().IsRegular() {
+			return nil
+		}
+		data, oerr := os.ReadFile(p)
+		if oerr != nil {
+			return oerr
+		}
+		return bundle.addBytes(prefix+"/"+relSlash, data, int64(fi.Mode().Perm()), fi.ModTime())
+	})
+	if walkErr != nil {
+		return fmt.Errorf("boxlite provision walk %s: %w", root, walkErr)
+	}
+	if err := bundle.close(); err != nil {
+		return fmt.Errorf("boxlite provision close tar: %w", err)
+	}
+	uploadCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	uploadURL := e.prefixPath("/boxes/"+boxID+"/files") +
+		"?path=" + url.QueryEscape("/") + "&overwrite=true"
+	req, err := http.NewRequestWithContext(uploadCtx, "PUT", uploadURL, bytes.NewReader(bundle.buf.Bytes()))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/x-tar")
+	auth, err := e.authHeader(ctx)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", auth)
+	resp, err := e.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("boxlite provision upload: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("boxlite provision upload HTTP %d: %s", resp.StatusCode, string(body))
+	}
+	slog.Info("boxlite template provisioned", "boxID", boxID, "dest", "/"+prefix, "files", bundle.fileCount)
+	return nil
+}
 
 // IsRemoteWorkspace marks this executor as cloud-hosted so the
 // LifecyclePool runs SnapshotWorkspace after every exec. Same contract
@@ -984,4 +1343,6 @@ var (
 	_ ExecutorPool         = (*BoxliteExecutorPool)(nil)
 	_ WorkspaceSnapshotter = (*BoxliteExecutor)(nil)
 	_ RemoteWorkspace      = (*BoxliteExecutor)(nil)
+	_ PortExposer          = (*BoxliteExecutor)(nil)
+	_ TemplateProvisioner  = (*BoxliteExecutor)(nil)
 )

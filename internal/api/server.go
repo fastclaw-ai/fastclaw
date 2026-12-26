@@ -12,6 +12,7 @@ import (
 	"github.com/fastclaw-ai/fastclaw/internal/agl"
 	"github.com/fastclaw-ai/fastclaw/internal/auth"
 	"github.com/fastclaw-ai/fastclaw/internal/config"
+	coderuntime "github.com/fastclaw-ai/fastclaw/internal/runtime"
 	"github.com/fastclaw-ai/fastclaw/internal/store"
 	"github.com/fastclaw-ai/fastclaw/internal/usage"
 	"github.com/fastclaw-ai/fastclaw/internal/workspace"
@@ -56,6 +57,8 @@ type Server struct {
 	// aglHub links end users' own computers (/v1/machines, /agl). Nil
 	// leaves both off.
 	aglHub     *agl.Hub
+	// runtimeMgr drives coding-agent project runtimes (/v1/agents/{id}/projects/{pid}/runtime/*).
+	runtimeMgr *coderuntime.Manager
 	acpMu      sync.Mutex
 	acpRuns    map[string]*acpRunState
 	groupMemMu sync.Mutex
@@ -106,10 +109,30 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 			"PATCH /v1/agents/{id}":                                  s.HandleUpdateAgent,
 			"DELETE /v1/agents/{id}":                                 s.HandleDeleteAgent,
 			"PUT /v1/agents/{id}/system-files/{name}":                s.HandlePutAgentSystemFile,
+			"GET /v1/agents/{id}/sessions/{session}/files":           s.HandleListSessionFiles,
 			"GET /v1/agents/{id}/sessions/{session}/files/{path...}": s.HandleGetSessionFile,
+			"POST /v1/agents/{id}/sessions/{session}/exec":           s.HandleExecSessionCommand,
+			"GET /v1/agents/{id}/sessions/{session}/terminal":        s.HandleSessionTerminal,
 		} {
 			mux.HandleFunc(pattern, s.authMiddleware(rateLimitMiddleware(s.limiter, getUserID, h)))
 		}
+	}
+	// Projects & coding-agent project runtimes over /v1 for integrating SaaS
+	// shells (e.g. ShipAny online builder). Scoped per caller/end-user.
+	for pattern, h := range map[string]http.HandlerFunc{
+		"GET /v1/runtime/templates":                               s.HandleListRuntimeTemplates,
+		"GET /v1/agents/{id}/projects":                            s.HandleListProjects,
+		"POST /v1/agents/{id}/projects":                           s.HandleCreateProject,
+		"DELETE /v1/agents/{id}/projects/{pid}":                   s.HandleDeleteProject,
+		"GET /v1/agents/{id}/projects/{pid}/runtime":              s.HandleGetProjectRuntime,
+		"POST /v1/agents/{id}/projects/{pid}/runtime/up":          s.HandleProjectRuntimeUp,
+		"POST /v1/agents/{id}/projects/{pid}/runtime/sleep":       s.HandleProjectRuntimeSleep,
+		"POST /v1/agents/{id}/projects/{pid}/runtime/wake":        s.HandleProjectRuntimeWake,
+		"DELETE /v1/agents/{id}/projects/{pid}/runtime":           s.HandleProjectRuntimeDelete,
+		"GET /v1/agents/{id}/projects/{pid}/preview":              s.HandleProjectPreview,
+		"GET /v1/agents/{id}/projects/{pid}/runtime/logs":         s.HandleProjectRuntimeLogs,
+	} {
+		mux.HandleFunc(pattern, s.authMiddleware(rateLimitMiddleware(s.limiter, getUserID, h)))
 	}
 	// Explicit provisioning of an app_user for a downstream end-user.
 	// Always available — any api_key call can use the same identity-

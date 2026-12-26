@@ -794,6 +794,37 @@ func readToolRow(ctx context.Context, st store.Store, ns, uid, aid string, dst a
 	return json.Unmarshal(blob, dst) == nil
 }
 
+// overlayToolSettings layers an app owner's user-scope tool providers and
+// tool categories between system and app_user (system → appOwner → appUser),
+// mirroring how loadUserSpace inherits model providers and agent defaults.
+func overlayToolSettings(ctx context.Context, st store.Store, cfg *config.Config, appOwner, userID string) {
+	if st == nil || cfg == nil || appOwner == "" {
+		return
+	}
+	var ownerProviders map[string]config.ToolProviderCfg
+	if readToolRow(ctx, st, NSToolProviders, appOwner, "", &ownerProviders) && len(ownerProviders) > 0 {
+		if cfg.ToolProviders == nil {
+			cfg.ToolProviders = map[string]config.ToolProviderCfg{}
+		}
+		maps.Copy(cfg.ToolProviders, ownerProviders)
+		var userProviders map[string]config.ToolProviderCfg
+		if readToolRow(ctx, st, NSToolProviders, userID, "", &userProviders) && len(userProviders) > 0 {
+			maps.Copy(cfg.ToolProviders, userProviders)
+		}
+	}
+	var ownerTools map[string]config.ToolCategoryCfg
+	if readToolRow(ctx, st, NSToolCategories, appOwner, "", &ownerTools) && len(ownerTools) > 0 {
+		if cfg.Tools == nil {
+			cfg.Tools = map[string]config.ToolCategoryCfg{}
+		}
+		maps.Copy(cfg.Tools, ownerTools)
+		var userTools map[string]config.ToolCategoryCfg
+		if readToolRow(ctx, st, NSToolCategories, userID, "", &userTools) && len(userTools) > 0 {
+			maps.Copy(cfg.Tools, userTools)
+		}
+	}
+}
+
 func overlayAgentDefaults(dst *config.AgentDefaults, ovr config.AgentDefaults) {
 	if ovr.Model != "" {
 		dst.Model = ovr.Model
@@ -871,6 +902,12 @@ func loadUserSpace(ctx context.Context, userID string, mb *bus.MessageBus, st st
 		}
 		overlayAgentDefaults(&cfg.Agents.Defaults, readUserScopeAgentDefaults(ctx, st, appOwner))
 		overlayAgentDefaults(&cfg.Agents.Defaults, readUserScopeAgentDefaults(ctx, st, userID))
+		// Inherit the owning account's user-scope tool providers and
+		// tool category chains (layer order: system → appOwner → appUser),
+		// matching model providers and agent defaults so end_user-owned
+		// private agents (e.g. Douchat contacts) also receive the
+		// account's image_gen / video_gen / web_search / tts tools.
+		overlayToolSettings(ctx, st, cfg, appOwner, userID)
 	}
 	config.LoadEnv().ApplyToConfig(cfg)
 	config.ApplyDefaults(cfg)

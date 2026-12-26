@@ -92,11 +92,22 @@ func (g *GRouter) Execute(ctx context.Context, req toolproviders.Request) (toolp
 	if a.GenerateAudio != nil {
 		body["generate_audio"] = *a.GenerateAudio
 	}
-	if len(a.Refs) > 0 {
-		body["first_image_url"] = a.Refs[0]
-	}
-	if len(a.Refs) > 1 {
-		body["last_image_url"] = a.Refs[1]
+	if len(a.VideoRefs) > 0 {
+		// Reference-to-video mode: gRouter rejects mixing first_image_url/last_image_url
+		// with reference_*_urls, so any paired images go in reference_image_urls.
+		body["reference_video_urls"] = a.VideoRefs
+		if len(a.Refs) > 0 {
+			body["reference_image_urls"] = a.Refs
+		}
+	} else if len(a.Refs) > 2 {
+		body["reference_image_urls"] = a.Refs
+	} else {
+		if len(a.Refs) > 0 {
+			body["first_image_url"] = a.Refs[0]
+		}
+		if len(a.Refs) > 1 {
+			body["last_image_url"] = a.Refs[1]
+		}
 	}
 
 	// Video generation commonly takes 1–5 minutes.

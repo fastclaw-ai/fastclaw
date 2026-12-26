@@ -26,6 +26,7 @@ type args struct {
 	Duration      int
 	GenerateAudio *bool
 	Refs          []string
+	VideoRefs     []string
 }
 
 func parseArgs(raw map[string]any) (args, error) {
@@ -55,17 +56,28 @@ func parseArgs(raw map[string]any) (args, error) {
 	if b, ok := raw["generate_audio"].(bool); ok {
 		a.GenerateAudio = &b
 	}
-	switch v := raw["image_urls"].(type) {
+	a.Refs = parseStringSlice(raw["image_urls"])
+	a.VideoRefs = parseStringSlice(raw["video_urls"])
+	return a, nil
+}
+
+func parseStringSlice(raw any) []string {
+	var out []string
+	switch v := raw.(type) {
 	case []string:
-		a.Refs = v
+		for _, s := range v {
+			if s != "" {
+				out = append(out, s)
+			}
+		}
 	case []any:
 		for _, u := range v {
 			if s, ok := u.(string); ok && s != "" {
-				a.Refs = append(a.Refs, s)
+				out = append(out, s)
 			}
 		}
 	}
-	return a, nil
+	return out
 }
 
 func urlVideos(urls []string) []toolproviders.Video {

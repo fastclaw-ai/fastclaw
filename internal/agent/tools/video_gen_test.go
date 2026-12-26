@@ -83,3 +83,50 @@ func TestVideoGenStoresVideoInWorkspace(t *testing.T) {
 		t.Fatalf("putInReply = %q", res.PutInReply)
 	}
 }
+
+func TestVideoGenAttachesReferenceVideos(t *testing.T) {
+	t.Setenv(billing.EnvAllowPrivate, "true")
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		_, _ = w.Write([]byte("ftypmp42editedvideo"))
+	}))
+	defer cdn.Close()
+
+	p := &fakeVideoProvider{resp: toolproviders.Response{
+		Model:  "happy-wan",
+		Videos: []toolproviders.Video{{URL: cdn.URL + "/edited.mp4"}},
+	}}
+	reg := toolproviders.NewRegistry()
+	reg.Register(p)
+	r := NewRegistry(t.TempDir(), t.TempDir())
+	r.SetSessionID("thinkany:s2")
+
+	files := &ImageFiles{
+		Save: func(_ context.Context, session, project, name string, data []byte, ct string) (string, error) {
+			return name, nil
+		},
+		Load: func(_ context.Context, session, project, p string) (agl.ToolFile, error) {
+			if strings.HasSuffix(p, ".mp4") {
+				return agl.ToolFile{Name: "prev.mp4", Bytes: []byte("\x00\x00\x00\x18ftypmp42fake")}, nil
+			}
+			return agl.ToolFile{Name: "frame.png", Bytes: testPNG}, nil
+		},
+	}
+	RegisterVideoGenChain(r, &toolproviders.Chain{
+		Category: "video_gen", Order: []string{"grouter/happy-wan"}, Registry: reg,
+		GetConfig: func(string) toolproviders.ProviderConfig { return toolproviders.ProviderConfig{} },
+	}, files)
+
+	_, err := r.Execute(context.Background(), "video_gen", `{"prompt":"replace tiger with lion","aspect_ratio":"3:4","duration":10,"images":["/workspace/frame.png"],"videos":["/workspace/prev.mp4"]}`)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	videoRefs, _ := p.args["video_urls"].([]string)
+	if len(videoRefs) != 1 || !strings.HasPrefix(videoRefs[0], "data:video/mp4;base64,") {
+		t.Fatalf("provider video_urls = %v", p.args["video_urls"])
+	}
+	imageRefs, _ := p.args["image_urls"].([]string)
+	if len(imageRefs) != 1 || !strings.HasPrefix(imageRefs[0], "data:image/png;base64,") {
+		t.Fatalf("provider image_urls = %v", p.args["image_urls"])
+	}
+}

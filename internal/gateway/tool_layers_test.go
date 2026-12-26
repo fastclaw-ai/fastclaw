@@ -68,3 +68,58 @@ func TestToolConfigLayersOwnerAndAgentOverTheSpace(t *testing.T) {
 		t.Fatal("expected base unchanged")
 	}
 }
+
+// End-user-owned private agents (e.g. Douchat contacts created with
+// owner="end_user") run inside the app_user's own UserSpace. That space
+// must inherit the owning account's user-scope tool providers and
+// categories (system → appOwner → appUser) just like model providers.
+func TestAppUserSpaceInheritsOwnerToolSettings(t *testing.T) {
+	st := newOnDemandStore(t)
+	ctx := context.Background()
+	mustUser(t, st, "acct", "user", "")
+	mustUser(t, st, "end_1", users.RoleAppUser, "acct")
+	mustAgent(t, st, "agt_end", "end_1")
+	save := func(uid, aid, ns string, data map[string]any) {
+		t.Helper()
+		if err := scope.SaveSetting(ctx, st, uid, aid, ns, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save("", "", NSToolCategories, map[string]any{
+		"web_search": map[string]any{"primary": "searxng/default"},
+	})
+	save("acct", "", NSToolCategories, map[string]any{
+		"image_gen": map[string]any{"primary": "grouter/nano-banana-2"},
+		"video_gen": map[string]any{"primary": "grouter/happy-wan"},
+	})
+	save("acct", "", NSToolProviders, map[string]any{
+		"grouter": map[string]any{"apiKey": "gr_owner", "endpoint": "https://api.grouter.ai/v1"},
+	})
+	save("end_1", "", NSToolCategories, map[string]any{
+		"web_search": map[string]any{"primary": "duckduckgo/default"},
+	})
+
+	cfg, err := assembleConfig(ctx, st, "end_1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	overlayToolSettings(ctx, st, cfg, "acct", "end_1")
+
+	if cfg.Tools["image_gen"].Primary != "grouter/nano-banana-2" {
+		t.Fatalf("missing owner image_gen: %+v", cfg.Tools)
+	}
+	if cfg.Tools["video_gen"].Primary != "grouter/happy-wan" {
+		t.Fatalf("missing owner video_gen: %+v", cfg.Tools)
+	}
+	if cfg.Tools["web_search"].Primary != "duckduckgo/default" {
+		t.Fatalf("end_user override lost: %+v", cfg.Tools["web_search"])
+	}
+	if cfg.ToolProviders["grouter"].APIKey != "gr_owner" {
+		t.Fatalf("missing owner grouter provider: %+v", cfg.ToolProviders)
+	}
+
+	avail := agentToolAvailability(cfg, "agt_end")
+	if !avail["image_gen"] || !avail["video_gen"] {
+		t.Fatalf("expected image_gen and video_gen available for end_user agent, got %+v", avail)
+	}
+}

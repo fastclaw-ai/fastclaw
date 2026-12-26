@@ -40,13 +40,17 @@ func (a *Agent) registerProjectRuntimeTools() {
 
 	reg.Register(
 		"start_app_preview",
-		"PRIMARY tool for building a web app / website / landing page / dashboard — INCLUDING requests like 'use template X to make Y' or '用某模板做个…'. "+
-			"Call this FIRST for such requests. Do NOT search for skills (find-skills / `npx skills find`) and do NOT hand-run a dev server for this — the template name (e.g. shipany) is a scaffold target, not a skill. "+
-			"It scaffolds the app from the template on first call, starts its dev server, and returns a live preview URL that hot-reloads as you edit files — so call it ONCE early, then just edit files and the preview updates itself. "+
+		"PRIMARY tool for building or previewing a web app / website / landing page / dashboard — INCLUDING existing Next.js/Vite/React projects in the workspace (pass `dir`, e.g. `dir: \"todo-next\"`, or omit to auto-detect) and template requests like 'use template X to make Y'. "+
+			"Do NOT search for skills (find-skills / `npx skills find`) and do NOT hand-run a dev server via exec — call this tool instead. "+
+			"If a project already exists in the workspace (or in `dir`), it boots that project's dev server directly; otherwise it scaffolds from the template on first call, starts its dev server, and returns a live preview URL that hot-reloads as you edit files. "+
 			"Works in any chat: if the chat is inside a project the app is homed there (shared/persistent); otherwise it lives in this chat's own workspace. Safe to call again to re-fetch the URL.",
 		map[string]any{
 			"type": "object",
 			"properties": map[string]any{
+				"dir": map[string]any{
+					"type":        "string",
+					"description": "Optional workspace subdirectory containing an existing web app (e.g. \"todo-next\") to preview directly without scaffolding a template.",
+				},
 				"template": map[string]any{
 					"type":        "string",
 					"description": tmplDesc,
@@ -70,30 +74,41 @@ func (a *Agent) registerProjectRuntimeTools() {
 				return "", fmt.Errorf("start_app_preview: no project or chat session to home the app in")
 			}
 			var args struct {
+				Dir      string `json:"dir"`
 				Template string `json:"template"`
 			}
 			_ = json.Unmarshal(raw, &args)
-			tmpl := strings.TrimSpace(args.Template)
-			if tmpl == "" {
-				tmpl = a.projectRuntime.DefaultTemplate()
-			}
-			rec, err := a.projectRuntime.Up(ctx, userID, a.name, projectID, sessionID, tmpl)
+			rec, err := a.projectRuntime.UpWithOptions(ctx, userID, a.name, projectID, sessionID, coderuntime.UpOptions{
+				TemplateRef: strings.TrimSpace(args.Template),
+				AppDir:      strings.TrimSpace(args.Dir),
+			})
 			if err != nil {
 				return "", fmt.Errorf("start_app_preview: %w", err)
 			}
-			// Redirect this turn's file tools into the app subfolder so the
-			// agent's edits land where the dev server serves (subsequent
-			// turns get this from bindSession).
-			reg.SetCodingSubdir(coderuntime.AppSubdir)
+			// Redirect file tools into AppSubdir only on the local Docker
+			// template path; pooled sandboxes and existing workspace projects
+			// already operate directly in /workspace.
+			if !a.projectRuntime.UsesPool() && !strings.HasPrefix(rec.TemplateRef, "workspace") {
+				reg.SetCodingSubdir(coderuntime.AppSubdir)
+				return fmt.Sprintf(
+					"Preview is live: %s (status: %s, template: %s).\n"+
+						"The app lives in the `%s/` folder of the workspace. Your file tools are already "+
+						"scoped there, so just edit files normally (e.g. write_file \"src/routes/index.tsx\") — "+
+						"they land in the app and the dev server hot-reloads. "+
+						"Use app_preview_logs if a change doesn't show up (build error).\n"+
+						"IMPORTANT: do NOT change the dev server port or the framework config's server.port "+
+						"(e.g. vite.config.ts) — the preview is mapped to port %d; changing it breaks the link.",
+					rec.PreviewURL, rec.Status, rec.TemplateRef, coderuntime.AppSubdir, rec.DevPort), nil
+			}
+			dirNote := "the workspace root"
+			if strings.HasPrefix(rec.TemplateRef, "workspace:") {
+				dirNote = fmt.Sprintf("`%s/`", strings.TrimPrefix(rec.TemplateRef, "workspace:"))
+			}
 			return fmt.Sprintf(
-				"Preview is live: %s (status: %s, template: %s).\n"+
-					"The app lives in the `%s/` folder of the workspace. Your file tools are already "+
-					"scoped there, so just edit files normally (e.g. write_file \"src/routes/index.tsx\") — "+
-					"they land in the app and the dev server hot-reloads. "+
-					"Use app_preview_logs if a change doesn't show up (build error).\n"+
-					"IMPORTANT: do NOT change the dev server port or the framework config's server.port "+
-					"(e.g. vite.config.ts) — the preview is mapped to port 3000; changing it breaks the link.",
-				rec.PreviewURL, rec.Status, rec.TemplateRef, coderuntime.AppSubdir), nil
+				"Preview is live: %s (status: %s, source: %s).\n"+
+					"The dev server is serving %s on port %d and hot-reloads as you edit files. "+
+					"Use app_preview_logs if a change doesn't show up (build error).",
+				rec.PreviewURL, rec.Status, rec.TemplateRef, dirNote, rec.DevPort), nil
 		},
 	)
 

@@ -11,7 +11,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/fastclaw-ai/fastclaw/internal/workspace"
 )
@@ -24,10 +26,22 @@ import (
 
 const (
 	maxTurnFiles        = 20
+	maxListSessionFiles = 500
+	maxListFilesCap     = 1000
 	maxInlineFileBytes  = 10 << 20
 	maxInlineTotalBytes = 25 << 20
 	codeFileNotFound    = "file_not_found"
 )
+
+// sessionFileEntry is one file in GET /v1/agents/{id}/sessions/{session}/files.
+type sessionFileEntry struct {
+	Name        string `json:"name"`
+	Path        string `json:"path"`
+	Size        int64  `json:"size"`
+	ContentType string `json:"content_type"`
+	URL         string `json:"url"`
+	ModifiedAt  string `json:"modified_at,omitempty"`
+}
 
 // turnFile is one file in a /v1 chat response (FastClaw extension).
 type turnFile struct {
@@ -166,6 +180,140 @@ func fileURL(base, agentID, projectID, sessionKey, p string) string {
 	return u
 }
 
+// HandleListSessionFiles handles
+// GET /v1/agents/{id}/sessions/{session}/files: list workspace files for a
+// conversation session (or ?project_id= shared project folder). Enforces the
+// same end-user ownership check as HandleGetSessionFile and skips build/dep
+// directories (node_modules, .git, .next, etc.).
+func (s *Server) HandleListSessionFiles(w http.ResponseWriter, r *http.Request) {
+	ident, ok := s.requireAgentAPI(w, r)
+	if !ok {
+		return
+	}
+	if s.workspace == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, errTypeServer, codeNotConfigured, "workspace storage not configured")
+		return
+	}
+	rec, err := s.appAgent(r, r.PathValue("id"))
+	if err != nil {
+		writeAgentNotFound(w)
+		return
+	}
+	sessionKey := r.PathValue("session")
+	projectID := strings.TrimSpace(r.URL.Query().Get("project_id"))
+	notFound := func() {
+		writeAPIError(w, http.StatusNotFound, errTypeNotFound, codeFileNotFound, "session not found")
+	}
+	if sessionKey == "" {
+		notFound()
+		return
+	}
+	ns := ident.EffectiveUserID()
+	ctx := r.Context()
+	if projectID != "" {
+		if proj, err := s.store.GetProject(ctx, ns, rec.ID, projectID); err != nil || proj == nil {
+			notFound()
+			return
+		}
+	} else if owned, err := s.store.HasChatSession(ctx, ns, rec.ID, sessionKey); err != nil || !owned {
+		notFound()
+		return
+	}
+
+	limit := maxListSessionFiles
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+		if n, err := strconv.Atoi(rawLimit); err == nil && n > 0 {
+			if n > maxListFilesCap {
+				n = maxListFilesCap
+			}
+			limit = n
+		}
+	}
+
+	objs, err := s.workspace.List(ctx, rec.ID, projectID, sessionKey)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, errTypeServer, "list_failed", "failed to list workspace files")
+		return
+	}
+
+	type normalizedObj struct {
+		path string
+		obj  workspace.ObjectInfo
+	}
+	filtered := make([]normalizedObj, 0, len(objs))
+	for _, o := range objs {
+		p := strings.TrimLeft(path.Clean("/"+filepath.ToSlash(o.Path)), "/")
+		if p == "" || p == "." || strings.HasPrefix(p, "..") {
+			continue
+		}
+		skip := false
+		for _, seg := range strings.Split(p, "/") {
+			if workspace.IsBuildArtifactDir(seg) {
+				skip = true
+				break
+			}
+		}
+		if skip {
+			continue
+		}
+		filtered = append(filtered, normalizedObj{path: p, obj: o})
+	}
+	sort.Slice(filtered, func(i, j int) bool {
+		return filtered[i].path < filtered[j].path
+	})
+	truncated := len(filtered) > limit
+	if truncated {
+		filtered = filtered[:limit]
+	}
+
+	base := requestBaseURL(r)
+	out := make([]sessionFileEntry, 0, len(filtered))
+	for _, item := range filtered {
+		ct := guessFileContentType(item.path, item.obj.ContentType)
+		entry := sessionFileEntry{
+			Name:        path.Base(item.path),
+			Path:        item.path,
+			Size:        item.obj.Size,
+			ContentType: ct,
+			URL:         fileURL(base, rec.ID, projectID, sessionKey, item.path),
+		}
+		if !item.obj.ModTime.IsZero() {
+			entry.ModifiedAt = item.obj.ModTime.UTC().Format(time.RFC3339)
+		}
+		out = append(out, entry)
+	}
+	w.Header().Set("Cache-Control", "private, max-age=0")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"files":     out,
+		"truncated": truncated,
+	})
+}
+
+func guessFileContentType(p, existing string) string {
+	ct := existing
+	if ct == "" || ct == "application/octet-stream" {
+		switch strings.ToLower(path.Ext(p)) {
+		case ".md", ".markdown", ".mdx":
+			return "text/markdown; charset=utf-8"
+		case ".ts", ".tsx":
+			return "text/typescript; charset=utf-8"
+		case ".jsx":
+			return "text/javascript; charset=utf-8"
+		case ".yaml", ".yml":
+			return "text/yaml; charset=utf-8"
+		case ".toml":
+			return "application/toml; charset=utf-8"
+		}
+		if guess := mime.TypeByExtension(path.Ext(p)); guess != "" {
+			ct = guess
+		}
+	}
+	if ct == "" {
+		return "application/octet-stream"
+	}
+	return ct
+}
+
 // HandleGetSessionFile handles
 // GET /v1/agents/{id}/sessions/{session}/files/{path...}: download a file
 // from a conversation's workspace. {session} is the conversation's
@@ -220,15 +368,8 @@ func (s *Server) HandleGetSessionFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer rc.Close()
-	ct := info.ContentType
-	if ct == "" || ct == "application/octet-stream" {
-		if guess := mime.TypeByExtension(path.Ext(p)); guess != "" {
-			ct = guess
-		}
-	}
-	if ct != "" {
-		w.Header().Set("Content-Type", ct)
-	}
+	ct := guessFileContentType(p, info.ContentType)
+	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("inline", map[string]string{"filename": path.Base(p)}))
 	w.Header().Set("Cache-Control", "private, max-age=0")
 	if !info.ModTime.IsZero() {

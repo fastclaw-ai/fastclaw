@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -54,7 +55,16 @@ const (
 // container, so Logs() can tail it without attaching to the process. The
 // scaffold (pnpm install) also streams here first (scaffoldToLog), so the
 // preview panel shows live build progress, then the dev server APPENDS.
-const devLogPath = "/workspace/.fastclaw-dev.log"
+const (
+	devLogPath = "/workspace/.fastclaw-dev.log"
+	devPidPath = "/tmp/.fastclaw-dev.pid"
+)
+
+// UsesPool reports whether this manager drives previews through the shared
+// turn-sandbox pool (boxlite/e2b) rather than a dedicated local Docker
+// container. Exported so agent tool wiring knows whether files live at
+// /workspace directly vs the Docker AppSubdir.
+func (m *Manager) UsesPool() bool { return m.usesPool() }
 
 // scaffoldToLog wraps a scaffold command so its combined stdout/stderr
 // streams to the dev log AS IT RUNS — a concurrent Logs() tail surfaces the
@@ -166,6 +176,9 @@ func NewManager(st store.Store, workspaceRoot, image string, policy *sandbox.Pol
 	if image == "" {
 		image = sandbox.DefaultImage
 	}
+	if backend == "" && pool != nil {
+		backend = pool.Backend()
+	}
 	return &Manager{
 		store:         st,
 		workspaceRoot: workspaceRoot,
@@ -183,6 +196,9 @@ func NewManager(st store.Store, workspaceRoot, image string, policy *sandbox.Pol
 // sandbox settings are saved. Existing live runtimes keep running; new
 // pooled preview starts use the refreshed backend/pool.
 func (m *Manager) SetSandboxPool(backend string, pool sandbox.ExecutorPool) {
+	if backend == "" && pool != nil {
+		backend = pool.Backend()
+	}
 	m.mu.Lock()
 	m.backend = backend
 	m.pool = pool
@@ -324,6 +340,21 @@ func (m *Manager) Get(ctx context.Context, userID, agentID, projectID, sessionID
 	return rec, nil
 }
 
+// UpOptions carries optional overrides for UpWithOptions.
+type UpOptions struct {
+	TemplateRef string
+	// TemplateURL optionally points to an http(s) tarball (.tar.gz / .tgz / .tar)
+	// stored in object storage (e.g. Cloudflare R2 presigned URL) or a Git
+	// archive. When set, the sandbox fetches and extracts it into /workspace
+	// during initial scaffold instead of requiring /template to be baked into
+	// the sandbox image.
+	TemplateURL string
+	// AppDir optionally points to a relative workspace subdirectory (e.g.
+	// "todo-next") containing an existing web app (package.json) to preview
+	// directly without scaffolding a template.
+	AppDir string
+}
+
 // Up brings a runtime to StatusRunning and returns the record with a live
 // PreviewURL. Idempotent: if the container is already up it just re-reads
 // state; if the workspace is empty it scaffolds first. The runtime is
@@ -331,8 +362,45 @@ func (m *Manager) Get(ctx context.Context, userID, agentID, projectID, sessionID
 // session dir (so a preview works without a pre-created project).
 //
 // templateRef may be empty when the runtime already exists (the stored
-// ref is reused); it is required on first provisioning.
+// ref is reused) or when previewing an existing workspace project.
 func (m *Manager) Up(ctx context.Context, userID, agentID, projectID, sessionID, templateRef string) (*store.ProjectRuntimeRecord, error) {
+	return m.UpWithOptions(ctx, userID, agentID, projectID, sessionID, UpOptions{TemplateRef: templateRef})
+}
+
+// cleanAppDir validates a caller-supplied relative workspace subdirectory.
+func cleanAppDir(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "." || s == "./" {
+		return "", nil
+	}
+	if strings.ContainsAny(s, "\x00\\") || strings.HasPrefix(s, "/") {
+		return "", fmt.Errorf("runtime: invalid app dir %q", raw)
+	}
+	cleaned := filepath.ToSlash(filepath.Clean(s))
+	if cleaned == "." {
+		return "", nil
+	}
+	if cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.Contains(cleaned, "/../") {
+		return "", fmt.Errorf("runtime: invalid app dir %q", raw)
+	}
+	return strings.TrimPrefix(cleaned, "./"), nil
+}
+
+// UpWithOptions is Up with optional overrides such as a dynamic TemplateURL
+// (e.g. a presigned R2 tarball) or an existing workspace AppDir.
+func (m *Manager) UpWithOptions(ctx context.Context, userID, agentID, projectID, sessionID string, opts UpOptions) (*store.ProjectRuntimeRecord, error) {
+	templateRef := strings.TrimSpace(opts.TemplateRef)
+	templateURL := strings.TrimSpace(opts.TemplateURL)
+	appDir, err := cleanAppDir(opts.AppDir)
+	if err != nil {
+		return nil, err
+	}
+	if templateURL != "" {
+		if err := validateTemplateURL(templateURL); err != nil {
+			return nil, err
+		}
+	}
+
 	scopeID, ws, err := m.scopeFor(agentID, projectID, sessionID)
 	if err != nil {
 		return nil, err
@@ -349,45 +417,59 @@ func (m *Manager) Up(ctx context.Context, userID, agentID, projectID, sessionID,
 			Status:    StatusNone,
 		}
 	}
+	templateExplicit := templateRef != "" || templateURL != ""
 	if templateRef != "" {
 		rec.TemplateRef = templateRef
-	}
-	if rec.TemplateRef == "" {
-		return nil, errors.New("runtime: templateRef is required on first Up")
-	}
-
-	m.mu.Lock()
-	spec, ok := m.templates[rec.TemplateRef]
-	if !ok && len(m.templates) == 1 {
-		// Lenient resolution: the model commonly passes a looser name
-		// ("shipany" for the registered "shipany-tanstack"). With a single
-		// template configured, treat any ref as that one and canonicalize.
-		for ref, s := range m.templates {
-			rec.TemplateRef, spec, ok = ref, s, true
-		}
-	}
-	m.mu.Unlock()
-	if !ok {
-		return nil, fmt.Errorf("runtime: unknown template %q (register it first)", rec.TemplateRef)
-	}
-	if spec.DevPort == 0 {
-		spec.DevPort = 3000
 	}
 
 	// Non-docker backend: run the dev server inside the agent's pooled
 	// executor (same sandbox the coding file tools write to) and expose
-	// the port via the backend's URL scheme. Branches off before any
-	// docker-specific machinery so the docker path below is untouched.
+	// the port via the backend's URL scheme.
 	if m.usesPool() {
-		return m.upViaPool(ctx, rec, spec, agentID, projectID, sessionID)
+		return m.upViaPool(ctx, rec, templateExplicit, templateURL, appDir, agentID, projectID, sessionID)
+	}
+
+	// Local Docker path: check whether we're previewing an existing workspace
+	// project directly (explicit appDir or auto-detected subdirectory) before
+	// requiring/scaffolding a registered template.
+	var (
+		spec       TemplateSpec
+		mountDir   string
+		isExisting bool
+	)
+	if detectedDir, found, derr := detectExistingProjectHost(ws, appDir, templateExplicit); derr != nil {
+		return nil, derr
+	} else if found {
+		isExisting = true
+		mountDir = detectedDir
+		rel, _ := filepath.Rel(ws, detectedDir)
+		rel = filepath.ToSlash(rel)
+		if rel == "." || rel == "" {
+			rec.TemplateRef = "workspace"
+		} else {
+			rec.TemplateRef = "workspace:" + rel
+		}
+		spec = TemplateSpec{
+			DevPort: 3000,
+			DevCmd:  buildWorkspaceProjectDevCmd("/workspace", 3000),
+		}
+	} else {
+		var resolved TemplateSpec
+		var rerr error
+		resolved, rerr = m.resolveTemplateSpec(rec, templateURL)
+		if rerr != nil {
+			return nil, rerr
+		}
+		spec = resolved
+		mountDir = filepath.Join(ws, AppSubdir)
 	}
 
 	// Already live? Re-read host port and return without churning the
-	// container.
+	// container (unless the caller explicitly asked for a different appDir).
 	m.mu.Lock()
 	sb := m.live[rtKey(userID, agentID, scopeID)]
 	m.mu.Unlock()
-	if sb != nil {
+	if sb != nil && appDir == "" {
 		if hp, perr := sb.HostPortFor(spec.DevPort); perr == nil {
 			rec.HostPort = hp
 			rec.DevPort = spec.DevPort
@@ -399,14 +481,11 @@ func (m *Manager) Up(ctx context.Context, userID, agentID, projectID, sessionID,
 		}
 		// Stale handle (container died) — drop it and rebuild below.
 		m.evict(userID, agentID, scopeID)
+	} else if sb != nil && appDir != "" {
+		m.evict(userID, agentID, scopeID)
 	}
 
-	// Home the app in an AppSubdir of the scope workspace, not the root —
-	// keeps the chat/project workspace from being buried under the
-	// template's files. The agent's file tools target the same subdir
-	// (registry codingSubdir), so edits still align with what's served.
-	ws = filepath.Join(ws, AppSubdir)
-	if mkErr := os.MkdirAll(ws, 0o755); mkErr != nil {
+	if mkErr := os.MkdirAll(mountDir, 0o755); mkErr != nil {
 		rec.Status = StatusCrashed
 		rec.LastError = "create app dir: " + mkErr.Error()
 		_ = m.store.SaveProjectRuntime(ctx, rec)
@@ -420,7 +499,7 @@ func (m *Manager) Up(ctx context.Context, userID, agentID, projectID, sessionID,
 	if spec.Image != "" {
 		img = spec.Image
 	}
-	sb = sandbox.NewDockerSandbox(img, ws, m.policy)
+	sb = sandbox.NewDockerSandbox(img, mountDir, m.policy)
 	sb.SetPublishPorts(map[int]int{spec.DevPort: 0})
 	if spec.TemplateMount != "" {
 		sb.SetTemplateMount(spec.TemplateMount)
@@ -431,13 +510,12 @@ func (m *Manager) Up(ctx context.Context, userID, agentID, projectID, sessionID,
 	//   - a PER-SCOPE node_modules volume mounted over /workspace/node_modules
 	//     so the 1GB+ dep tree never touches the slow bind mount AND can
 	//     hard-link from the store (same filesystem). Persists across
-	//     sleep/wake; removed on Stop. The host's app/node_modules stays
-	//     empty (shadowed) — fine, the UI filters it and only the runtime
-	//     container needs it.
-	sb.SetExtraVolumes([]string{
-		pnpmStoreVolume + ":" + pnpmStorePath,
-		nmVolumeName(scopeID) + ":/workspace/node_modules",
-	})
+	//     sleep/wake; removed on Stop.
+	extraVolumes := []string{pnpmStoreVolume + ":" + pnpmStorePath}
+	if !isExisting {
+		extraVolumes = append(extraVolumes, nmVolumeName(scopeID)+":/workspace/node_modules")
+	}
+	sb.SetExtraVolumes(extraVolumes)
 
 	rec.Status = StatusStarting
 	rec.DevPort = spec.DevPort
@@ -457,7 +535,9 @@ func (m *Manager) Up(ctx context.Context, userID, agentID, projectID, sessionID,
 
 	// Scaffold on an empty workspace. Output streams to the dev log so the
 	// preview panel can tail the live pnpm-install progress (scaffoldToLog).
-	if m.needsScaffold(ctx, sb) && spec.ScaffoldCmd != "" {
+	didScaffold := false
+	if !isExisting && m.needsScaffold(ctx, sb) && spec.ScaffoldCmd != "" {
+		didScaffold = true
 		rec.Status = StatusScaffolding
 		_ = m.store.SaveProjectRuntime(ctx, rec)
 		if _, serr := sb.Exec(ctx, scaffoldToLog(spec.ScaffoldCmd), "/workspace"); serr != nil {
@@ -472,21 +552,15 @@ func (m *Manager) Up(ctx context.Context, userID, agentID, projectID, sessionID,
 	// Start the dev server, backgrounded so Exec returns immediately. The
 	// container's PID 1 is `tail -f /dev/null`, so the nohup'd process
 	// keeps running after this docker exec returns.
-	if err := m.startDevServer(ctx, sb, spec.DevCmd); err != nil {
+	if err := m.startDevServer(ctx, sb, spec.DevCmd, !didScaffold); err != nil {
 		rec.Status = StatusCrashed
 		rec.LastError = "start dev server: " + err.Error()
 		_ = m.store.SaveProjectRuntime(ctx, rec)
 		return nil, fmt.Errorf("runtime: start dev server: %w", err)
 	}
 
-	// Don't declare "running" until the dev server actually answers on the
-	// published port — otherwise the preview URL 404s/refuses while Vite is
-	// still booting (or forever, if it crashed / bound a different port
-	// because something rewrote the framework config). Poll inside the
-	// container; on timeout, surface the real bound port from the log so
-	// the failure is actionable instead of a silent dead link. The budget
-	// covers SSR templates (vite+nitro) whose FIRST request triggers a
-	// cold compile that alone runs well past a minute in a container.
+	// Poll inside the container until the dev server answers OR its process
+	// exits early (fail-fast instead of waiting the full 5-minute budget).
 	if err := m.waitForDevServer(ctx, sb, spec.DevPort, 5*time.Minute); err != nil {
 		rec.Status = StatusCrashed
 		rec.LastError = err.Error()
@@ -513,15 +587,54 @@ func (m *Manager) Up(ctx context.Context, userID, agentID, projectID, sessionID,
 	return rec, nil
 }
 
-// Sleep stops the container to free compute but keeps the workspace and
-// the record. Wake (or the next Up) recreates it. Status → sleeping,
-// host port cleared (the old binding is gone).
+func (m *Manager) resolveTemplateSpec(rec *store.ProjectRuntimeRecord, templateURL string) (TemplateSpec, error) {
+	if rec.TemplateRef == "" {
+		if def := m.DefaultTemplate(); def != "" {
+			rec.TemplateRef = def
+		} else {
+			return TemplateSpec{}, errors.New("runtime: templateRef is required on first Up")
+		}
+	}
+
+	m.mu.Lock()
+	spec, ok := m.templates[rec.TemplateRef]
+	if !ok && len(m.templates) == 1 {
+		for ref, s := range m.templates {
+			rec.TemplateRef, spec, ok = ref, s, true
+		}
+	}
+	if !ok && templateURL != "" && m.defaultRef != "" {
+		spec, ok = m.templates[m.defaultRef]
+	}
+	m.mu.Unlock()
+	if !ok {
+		return TemplateSpec{}, fmt.Errorf("runtime: unknown template %q (register it first)", rec.TemplateRef)
+	}
+	if templateURL != "" {
+		spec.ScaffoldCmd = buildTemplateURLScaffold(templateURL)
+		spec.TemplateMount = ""
+	}
+	if spec.DevPort == 0 {
+		spec.DevPort = 3000
+	}
+	return spec, nil
+}
+
+// Sleep stops the container (or releases the pooled cloud sandbox) to free
+// compute while keeping the workspace and the runtime record. Wake (or the
+// next Up) recreates it. Status → sleeping, host port cleared.
 func (m *Manager) Sleep(ctx context.Context, userID, agentID, projectID, sessionID string) error {
 	scopeID, _, err := m.scopeFor(agentID, projectID, sessionID)
 	if err != nil {
 		return err
 	}
-	m.evict(userID, agentID, scopeID)
+	if m.usesPool() {
+		if rerr := m.pool.Release(agentID, projectID, sessionID); rerr != nil {
+			slog.Warn("runtime sleep: release pooled sandbox", "scope", scopeID, "backend", m.backend, "error", rerr)
+		}
+	} else {
+		m.evict(userID, agentID, scopeID)
+	}
 	rec, err := m.store.GetProjectRuntime(ctx, userID, agentID, scopeID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -549,10 +662,112 @@ func (m *Manager) Stop(ctx context.Context, userID, agentID, projectID, sessionI
 	if err != nil {
 		return err
 	}
-	m.evict(userID, agentID, scopeID)
-	// The container is gone; reclaim its per-scope node_modules volume.
-	removeVolume(nmVolumeName(scopeID))
+	if m.usesPool() {
+		if rerr := m.pool.Release(agentID, projectID, sessionID); rerr != nil {
+			slog.Warn("runtime stop: release pooled sandbox", "scope", scopeID, "backend", m.backend, "error", rerr)
+		}
+	} else {
+		m.evict(userID, agentID, scopeID)
+		// The container is gone; reclaim its per-scope node_modules volume.
+		removeVolume(nmVolumeName(scopeID))
+	}
 	return m.store.DeleteProjectRuntime(ctx, userID, agentID, scopeID)
+}
+
+// StartIdleSweeper runs a background loop that periodically sleeps runtimes
+// whose last activity exceeds idleTTL so idle sandboxes don't burn compute.
+func (m *Manager) StartIdleSweeper(ctx context.Context, idleTTL time.Duration) {
+	if idleTTL <= 0 {
+		return
+	}
+	interval := idleTTL / 4
+	if interval < time.Minute {
+		interval = time.Minute
+	}
+	if interval > 5*time.Minute {
+		interval = 5 * time.Minute
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if slept := m.SweepIdle(ctx, idleTTL); slept > 0 {
+					slog.Info("project runtime idle sweep", "slept", slept, "ttl", idleTTL)
+				}
+			}
+		}
+	}()
+}
+
+// SweepIdle sleeps every StatusRunning runtime whose UpdatedAt is older than
+// idleTTL and returns the number of runtimes put to sleep.
+func (m *Manager) SweepIdle(ctx context.Context, idleTTL time.Duration) int {
+	if idleTTL <= 0 || m.store == nil {
+		return 0
+	}
+	all, err := m.store.ListAllProjectRuntimes(ctx)
+	if err != nil {
+		slog.Warn("project runtime idle sweep: list failed", "error", err)
+		return 0
+	}
+	cutoff := time.Now().Add(-idleTTL)
+	slept := 0
+	for _, rec := range all {
+		if rec.Status != StatusRunning {
+			continue
+		}
+		if rec.UpdatedAt.IsZero() || rec.UpdatedAt.After(cutoff) {
+			continue
+		}
+		pid, sid := splitScopeID(rec.ProjectID)
+		if err := m.Sleep(ctx, rec.UserID, rec.AgentID, pid, sid); err != nil {
+			slog.Warn("project runtime idle sweep: sleep failed", "scope", rec.ProjectID, "error", err)
+			continue
+		}
+		slept++
+	}
+	return slept
+}
+
+func splitScopeID(scopeID string) (projectID, sessionID string) {
+	if strings.HasPrefix(scopeID, "sess:") {
+		return "", strings.TrimPrefix(scopeID, "sess:")
+	}
+	return scopeID, ""
+}
+
+func validateTemplateURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("runtime: templateUrl must be a valid http(s) URL")
+	}
+	return nil
+}
+
+// buildTemplateURLScaffold downloads an http(s) tarball (R2 presigned URL or
+// GitHub archive) into /workspace, unwraps a single top-level directory if
+// present, installs deps preferring the warm pnpm store, and records a git
+// baseline commit.
+func buildTemplateURLScaffold(templateURL string) string {
+	return "set -e; mkdir -p /workspace /tmp/fc-tpl; " +
+		"curl -fsSL " + shellSingleQuote(templateURL) + " -o /tmp/fc-tpl/archive.tar; " +
+		"tar -xf /tmp/fc-tpl/archive.tar -C /tmp/fc-tpl; rm -f /tmp/fc-tpl/archive.tar; " +
+		`entries=$(ls -A /tmp/fc-tpl | wc -l); ` +
+		`if [ "$entries" -eq 1 ] && [ -d "/tmp/fc-tpl/$(ls -A /tmp/fc-tpl)" ]; then src="/tmp/fc-tpl/$(ls -A /tmp/fc-tpl)"; else src="/tmp/fc-tpl"; fi; ` +
+		`tar -C "$src" --exclude=node_modules --exclude=.git --exclude=.output --exclude=dist -cf - . | tar -C /workspace -xf -; ` +
+		"rm -rf /tmp/fc-tpl; cd /workspace; " +
+		"command -v pnpm >/dev/null 2>&1 || npm i -g pnpm; " +
+		"pnpm config set store-dir /pnpm-store 2>/dev/null || true; " +
+		"pnpm config set verify-deps-before-run false 2>/dev/null || true; " +
+		"if [ -f pnpm-lock.yaml ]; then pnpm install --prefer-offline || pnpm install || true; pnpm rebuild 2>/dev/null || true; " +
+		"elif [ -f package.json ]; then npm install; fi; " +
+		"git config --global --add safe.directory '*' 2>/dev/null || true; " +
+		"git init -q 2>/dev/null || true; git add -A 2>/dev/null || true; " +
+		"git -c user.email=bot@fastclaw -c user.name=fastclaw commit -q -m baseline 2>/dev/null || true"
 }
 
 // Exec runs a one-shot command inside the runtime container (for git
@@ -663,8 +878,8 @@ func (m *Manager) ChangedFiles(ctx context.Context, userID, agentID, projectID, 
 // the agent share the SAME executor (same pool key: agent+project), files
 // the coding agent writes are already on the dev server's disk, so HMR
 // works with no host bind mount and no file sync — the property that makes
-// the preview work on cloud backends like E2B.
-func (m *Manager) upViaPool(ctx context.Context, rec *store.ProjectRuntimeRecord, spec TemplateSpec, agentID, projectID, sessionID string) (*store.ProjectRuntimeRecord, error) {
+// the preview work on cloud backends like E2B / BoxLite.
+func (m *Manager) upViaPool(ctx context.Context, rec *store.ProjectRuntimeRecord, templateExplicit bool, templateURL, appDir, agentID, projectID, sessionID string) (*store.ProjectRuntimeRecord, error) {
 	ex, err := m.pool.Get(ctx, agentID, projectID, sessionID)
 	if err != nil {
 		rec.Status = StatusCrashed
@@ -680,16 +895,50 @@ func (m *Manager) upViaPool(ctx context.Context, rec *store.ProjectRuntimeRecord
 		return rec, errors.New(rec.LastError)
 	}
 
+	// Detect an existing workspace Node project (either explicitly named via
+	// appDir, or auto-discovered when the caller didn't request a specific
+	// template scaffold). This lets `start_app_preview` boot projects already
+	// created in subdirectories like `todo-next/` instead of scaffolding a
+	// blank template over `/workspace`.
+	var (
+		spec       TemplateSpec
+		isExisting bool
+	)
+	if detectedRel, found, derr := detectExistingProjectExec(ctx, ex, appDir, templateExplicit); derr != nil {
+		rec.Status = StatusCrashed
+		rec.LastError = derr.Error()
+		_ = m.store.SaveProjectRuntime(ctx, rec)
+		return rec, derr
+	} else if found {
+		isExisting = true
+		targetDir := "/workspace"
+		if detectedRel != "" && detectedRel != "." {
+			targetDir = "/workspace/" + detectedRel
+			rec.TemplateRef = "workspace:" + detectedRel
+		} else {
+			rec.TemplateRef = "workspace"
+		}
+		spec = TemplateSpec{
+			DevPort: 3000,
+			DevCmd:  buildWorkspaceProjectDevCmd(targetDir, 3000),
+		}
+	} else {
+		resolved, rerr := m.resolveTemplateSpec(rec, templateURL)
+		if rerr != nil {
+			return rec, rerr
+		}
+		spec = resolved
+	}
+
 	rec.Status = StatusStarting
 	rec.DevPort = spec.DevPort
 	rec.HostPort = 0
+	rec.LastError = ""
 	_ = m.store.SaveProjectRuntime(ctx, rec)
 
 	// Seed the template into the sandbox when a local checkout is set and
 	// the backend can upload it (cloud sandboxes have no host bind mount).
-	// Otherwise the scaffold's `[ -d /template ]` guard falls back to a
-	// template baked into the sandbox image.
-	if spec.TemplateMount != "" {
+	if !isExisting && spec.TemplateMount != "" {
 		if tp, ok := ex.(sandbox.TemplateProvisioner); ok {
 			if fi, statErr := os.Stat(spec.TemplateMount); statErr == nil && fi.IsDir() {
 				if perr := tp.ProvisionDir(ctx, spec.TemplateMount, "/template"); perr != nil {
@@ -701,7 +950,9 @@ func (m *Manager) upViaPool(ctx context.Context, rec *store.ProjectRuntimeRecord
 
 	// Scaffold an empty workspace. Output streams to the dev log so the
 	// preview panel can tail the live pnpm-install progress (scaffoldToLog).
-	if spec.ScaffoldCmd != "" && m.needsScaffoldExec(ctx, ex) {
+	didScaffold := false
+	if !isExisting && spec.ScaffoldCmd != "" && m.needsScaffoldExec(ctx, ex) {
+		didScaffold = true
 		rec.Status = StatusScaffolding
 		_ = m.store.SaveProjectRuntime(ctx, rec)
 		if _, serr := ex.Exec(ctx, scaffoldToLog(spec.ScaffoldCmd), 10*time.Minute); serr != nil {
@@ -713,19 +964,27 @@ func (m *Manager) upViaPool(ctx context.Context, rec *store.ProjectRuntimeRecord
 		}
 	}
 
-	// Start the dev server (backgrounded) and wait until it answers.
-	if serr := m.startDevServerExec(ctx, ex, spec.DevCmd, spec.DevPort); serr != nil {
+	// Start the dev server (backgrounded) and wait until it answers OR exits
+	// early (fail-fast). If the dev server is already listening on the port,
+	// skip the wait loop completely.
+	tStart := time.Now()
+	alreadyUp, serr := m.startDevServerExec(ctx, ex, spec.DevCmd, spec.DevPort, !didScaffold, appDir != "")
+	if serr != nil {
 		rec.Status = StatusCrashed
 		rec.LastError = "start dev server: " + serr.Error()
 		_ = m.store.SaveProjectRuntime(ctx, rec)
 		return rec, fmt.Errorf("runtime: start dev server: %w", serr)
 	}
-	if werr := m.waitForDevServerExec(ctx, ex, spec.DevPort, 5*time.Minute); werr != nil {
-		rec.Status = StatusCrashed
-		rec.LastError = werr.Error()
-		_ = m.store.SaveProjectRuntime(ctx, rec)
-		return rec, fmt.Errorf("runtime: %w", werr)
+	tLaunch := time.Since(tStart)
+	if !alreadyUp {
+		if werr := m.waitForDevServerExec(ctx, ex, spec.DevPort, 5*time.Minute); werr != nil {
+			rec.Status = StatusCrashed
+			rec.LastError = werr.Error()
+			_ = m.store.SaveProjectRuntime(ctx, rec)
+			return rec, fmt.Errorf("runtime: %w", werr)
+		}
 	}
+	tWait := time.Since(tStart) - tLaunch
 
 	url, perr := exposer.ExposePort(ctx, spec.DevPort)
 	if perr != nil {
@@ -734,6 +993,7 @@ func (m *Manager) upViaPool(ctx context.Context, rec *store.ProjectRuntimeRecord
 		_ = m.store.SaveProjectRuntime(ctx, rec)
 		return rec, fmt.Errorf("runtime: expose port: %w", perr)
 	}
+	tExpose := time.Since(tStart) - tLaunch - tWait
 	rec.PreviewURL = url
 	rec.Status = StatusRunning
 	rec.LastError = ""
@@ -741,8 +1001,115 @@ func (m *Manager) upViaPool(ctx context.Context, rec *store.ProjectRuntimeRecord
 		return rec, serr
 	}
 	slog.Info("project runtime up (pooled)", "agent", agentID, "scope", rec.ProjectID,
-		"backend", m.backend, "preview", url)
+		"backend", m.backend, "preview", url, "alreadyUp", alreadyUp,
+		"launchMs", tLaunch.Milliseconds(), "waitMs", tWait.Milliseconds(), "exposeMs", tExpose.Milliseconds())
 	return rec, nil
+}
+
+// detectExistingProjectExec checks whether the sandbox already has a Node
+// project (package.json) to preview directly.
+//   - When appDir is explicitly supplied, requires /workspace/<appDir>/package.json.
+//   - When templateExplicit is false and appDir is empty, checks /workspace/package.json,
+//     /workspace/app/package.json, and then top-level /workspace/*/package.json
+//     (skipping node_modules and hidden dirs).
+func detectExistingProjectExec(ctx context.Context, ex sandbox.Executor, appDir string, templateExplicit bool) (string, bool, error) {
+	if appDir != "" {
+		check := fmt.Sprintf(`test -f %s && echo FOUND || echo MISSING`, shellSingleQuote("/workspace/"+appDir+"/package.json"))
+		out, err := ex.Exec(ctx, check, 20*time.Second)
+		if err != nil {
+			return "", false, fmt.Errorf("runtime: check app dir %q: %w", appDir, err)
+		}
+		if !strings.Contains(out, "FOUND") {
+			return "", false, fmt.Errorf("runtime: no package.json found in workspace directory %q", appDir)
+		}
+		return appDir, true, nil
+	}
+	if templateExplicit {
+		return "", false, nil
+	}
+	probe := `if [ -f /workspace/package.json ]; then echo "."; ` +
+		`elif [ -f /workspace/app/package.json ]; then echo "app"; ` +
+		`else for f in /workspace/*/package.json; do [ -f "$f" ] || continue; d=$(basename "$(dirname "$f")"); case "$d" in node_modules|.*) continue;; esac; echo "$d"; break; done; fi`
+	out, err := ex.Exec(ctx, probe, 20*time.Second)
+	if err != nil {
+		return "", false, nil
+	}
+	found := strings.TrimSpace(out)
+	if found == "" {
+		return "", false, nil
+	}
+	return found, true, nil
+}
+
+// detectExistingProjectHost mirrors detectExistingProjectExec on the local
+// host workspace directory for the Docker runtime path.
+func detectExistingProjectHost(ws, appDir string, templateExplicit bool) (string, bool, error) {
+	if appDir != "" {
+		target := filepath.Join(ws, filepath.FromSlash(appDir))
+		if _, err := os.Stat(filepath.Join(target, "package.json")); err != nil {
+			return "", false, fmt.Errorf("runtime: no package.json found in workspace directory %q", appDir)
+		}
+		return target, true, nil
+	}
+	if templateExplicit {
+		return "", false, nil
+	}
+	if _, err := os.Stat(filepath.Join(ws, "package.json")); err == nil {
+		return ws, true, nil
+	}
+	if _, err := os.Stat(filepath.Join(ws, AppSubdir, "package.json")); err == nil {
+		return filepath.Join(ws, AppSubdir), true, nil
+	}
+	entries, err := os.ReadDir(ws)
+	if err != nil {
+		return "", false, nil
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if name == "node_modules" || strings.HasPrefix(name, ".") {
+			continue
+		}
+		candidate := filepath.Join(ws, name)
+		if _, statErr := os.Stat(filepath.Join(candidate, "package.json")); statErr == nil {
+			return candidate, true, nil
+		}
+	}
+	return "", false, nil
+}
+
+// buildWorkspaceProjectDevCmd installs missing deps (if node_modules is absent)
+// and launches an existing Node project's dev server bound to 0.0.0.0:<port>.
+// Uses `exec` so the tracked PID in devPidPath stays equal to the dev server's
+// process, allowing waitForDevServer* to fail fast if it crashes.
+func buildWorkspaceProjectDevCmd(appDir string, port int) string {
+	dirQ := shellSingleQuote(appDir)
+	return fmt.Sprintf(
+		`set -e; cd %s; `+
+			`if [ ! -d node_modules ]; then `+
+			`if [ -f pnpm-lock.yaml ]; then `+
+			`(command -v pnpm >/dev/null 2>&1 || npm i -g pnpm); `+
+			`pnpm config set store-dir /pnpm-store 2>/dev/null || true; `+
+			`pnpm config set verify-deps-before-run false 2>/dev/null || true; `+
+			`pnpm install --prefer-offline || pnpm install; `+
+			`elif [ -f yarn.lock ]; then yarn install; `+
+			`else npm install --no-audit --no-fund --prefer-offline; fi; `+
+			`fi; `+
+			`export HOST=0.0.0.0 PORT=%d NEXT_TELEMETRY_DISABLED=1; `+
+			`script=$(node -e 'const p=require("./package.json"); console.log((p.scripts&&p.scripts.dev)||"")' 2>/dev/null || true); `+
+			`if echo "$script" | grep -qw next; then `+
+			`if [ -x ./node_modules/.bin/next ]; then exec ./node_modules/.bin/next dev -H 0.0.0.0 -p %d; else exec npx next dev -H 0.0.0.0 -p %d; fi; `+
+			`elif echo "$script" | grep -Eqw 'vite|astro|nuxt'; then `+
+			`if [ -f pnpm-lock.yaml ] && command -v pnpm >/dev/null 2>&1; then exec pnpm run dev -- --host 0.0.0.0 --port %d; else exec npm run dev -- --host 0.0.0.0 --port %d; fi; `+
+			`elif [ -n "$script" ]; then `+
+			`if [ -f pnpm-lock.yaml ] && command -v pnpm >/dev/null 2>&1; then exec pnpm run dev; else exec npm run dev; fi; `+
+			`elif node -e 'const p=require("./package.json"); process.exit(p.scripts&&p.scripts.start?0:1)' 2>/dev/null; then `+
+			`exec npm start; `+
+			`else echo "package.json has no dev or start script" >&2; exit 1; fi`,
+		dirQ, port, port, port, port, port,
+	)
 }
 
 // poolExec runs a one-shot command in the project's pooled executor.
@@ -768,40 +1135,94 @@ func (m *Manager) needsScaffoldExec(ctx context.Context, ex sandbox.Executor) bo
 	return !strings.Contains(out, "FOUND")
 }
 
-// startDevServerExec launches the dev server backgrounded in the executor,
-// skipping if something already answers on the port (a re-Up on a live
-// sandbox) so we don't stack a second server that fails to bind.
-func (m *Manager) startDevServerExec(ctx context.Context, ex sandbox.Executor, devCmd string, port int) error {
+func buildDevLaunchCommand(devCmd string, freshLog bool) string {
+	redir := ">>"
+	if freshLog {
+		redir = ">"
+	}
+	inner := fmt.Sprintf("echo $$ > %s; %s", devPidPath, devCmd)
+	return fmt.Sprintf("rm -f %s; setsid sh -c %s %s %s 2>&1 < /dev/null & echo started",
+		devPidPath, shellSingleQuote(inner), redir, devLogPath)
+}
+
+// buildDevWaitLoopCommand polls 127.0.0.1:<port> AND checks process liveness
+// inside a single sandbox exec (for up to chunkSec seconds), avoiding dozens of
+// remote exec + WebSocket roundtrips on cloud sandboxes like BoxLite / E2B.
+func buildDevWaitLoopCommand(port, chunkSec int) string {
+	if chunkSec < 1 {
+		chunkSec = 1
+	}
+	return fmt.Sprintf(
+		`i=0; while [ "$i" -lt %d ]; do `+
+			`code=$(curl -s --noproxy '*' -o /dev/null -w '%%{http_code}' --max-time 30 http://127.0.0.1:%d/ 2>/dev/null || echo 000); `+
+			`if [ "$code" != "000" ] && [ "${#code}" -eq 3 ]; then echo "UP:$code"; exit 0; fi; `+
+			`if [ -f %s ]; then pid=$(cat %s 2>/dev/null); if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then `+
+			`code2=$(curl -s --noproxy '*' -o /dev/null -w '%%{http_code}' --max-time 2 http://127.0.0.1:%d/ 2>/dev/null || echo 000); `+
+			`if [ "$code2" != "000" ] && [ "${#code2}" -eq 3 ]; then echo "UP:$code2"; exit 0; fi; `+
+			`echo "EXITED"; exit 0; fi; fi; `+
+			`sleep 1; i=$((i+1)); done; echo "WAIT"`,
+		chunkSec, port, devPidPath, devPidPath, port,
+	)
+}
+
+// startDevServerExec launches the dev server backgrounded in the executor in a
+// single RPC. When !forceRestart and something already answers on port, returns
+// alreadyUp=true without restarting.
+func (m *Manager) startDevServerExec(ctx context.Context, ex sandbox.Executor, devCmd string, port int, freshLog, forceRestart bool) (alreadyUp bool, err error) {
 	if devCmd == "" {
-		return errors.New("template DevCmd is empty")
+		return false, errors.New("template DevCmd is empty")
 	}
-	probe := fmt.Sprintf(`curl -s --noproxy '*' -o /dev/null -w '%%{http_code}' --max-time 5 http://127.0.0.1:%d/ 2>/dev/null || echo 000`, port)
-	if out, _ := ex.Exec(ctx, probe, 15*time.Second); func() bool {
-		c := strings.TrimSpace(out)
-		return len(c) == 3 && c != "000"
-	}() {
-		return nil
+	launch := buildDevLaunchCommand(devCmd, freshLog)
+	var cmd string
+	if forceRestart {
+		cmd = fmt.Sprintf(
+			`if [ -f %s ]; then pid=$(cat %s 2>/dev/null); [ -n "$pid" ] && kill -TERM -- -"$pid" "$pid" 2>/dev/null || true; rm -f %s; fi; %s`,
+			devPidPath, devPidPath, devPidPath, launch,
+		)
+	} else {
+		cmd = fmt.Sprintf(
+			`code=$(curl -s --noproxy '*' -o /dev/null -w '%%{http_code}' --max-time 3 http://127.0.0.1:%d/ 2>/dev/null || echo 000); `+
+				`if [ "$code" != "000" ] && [ "${#code}" -eq 3 ]; then echo "ALREADY_UP"; exit 0; fi; %s`,
+			port, launch,
+		)
 	}
-	wrapped := fmt.Sprintf("setsid sh -c %s >> %s 2>&1 < /dev/null & echo started",
-		shellSingleQuote(devCmd), devLogPath)
-	_, err := ex.Exec(ctx, wrapped, 30*time.Second)
-	return err
+	out, err := ex.Exec(ctx, cmd, 30*time.Second)
+	if err != nil {
+		return false, err
+	}
+	return strings.Contains(out, "ALREADY_UP"), nil
 }
 
 // waitForDevServerExec mirrors waitForDevServer for the Executor interface:
-// poll the dev port from inside the sandbox until it answers (any 2xx–5xx,
-// since a half-finished edit legitimately 500s), then return. On timeout
-// surface the port Vite actually bound for an actionable error.
+// runs in-sandbox 45-second wait loops until the dev port answers (any 2xx–5xx),
+// failing fast if the dev server process exits early or ctx is canceled.
 func (m *Manager) waitForDevServerExec(ctx context.Context, ex sandbox.Executor, port int, timeout time.Duration) error {
-	probe := fmt.Sprintf(`curl -s --noproxy '*' -o /dev/null -w '%%{http_code}' --max-time 60 http://127.0.0.1:%d/ 2>/dev/null || echo 000`, port)
-	const step = 3 * time.Second
-	for waited := time.Duration(0); waited < timeout; waited += step {
-		out, _ := ex.Exec(ctx, probe, 90*time.Second)
-		code := strings.TrimSpace(out)
-		if len(code) == 3 && code[0] >= '2' && code[0] <= '5' {
-			return nil
+	const chunkSec = 45
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		_, _ = ex.Exec(ctx, fmt.Sprintf("sleep %d", int(step.Seconds())), step+10*time.Second)
+		rem := int(time.Until(deadline).Seconds())
+		if rem < 1 {
+			rem = 1
+		}
+		if rem > chunkSec {
+			rem = chunkSec
+		}
+		out, _ := ex.Exec(ctx, buildDevWaitLoopCommand(port, rem), time.Duration(rem+45)*time.Second)
+		status := strings.TrimSpace(out)
+		if strings.HasPrefix(status, "UP:") {
+			code := strings.TrimPrefix(status, "UP:")
+			if len(code) == 3 && code[0] >= '2' && code[0] <= '5' {
+				return nil
+			}
+		}
+		if status == "EXITED" {
+			logTail, _ := ex.Exec(ctx, "tail -n 40 "+devLogPath+" 2>/dev/null", 20*time.Second)
+			return fmt.Errorf("dev server exited before listening on port %d. Log tail:\n%s",
+				port, tail(strings.TrimSpace(logTail), 800))
+		}
 	}
 	logTail, _ := ex.Exec(ctx, "tail -n 40 "+devLogPath+" 2>/dev/null", 30*time.Second)
 	if boundPort := detectVitePort(logTail); boundPort != 0 && boundPort != port {
@@ -815,36 +1236,35 @@ func (m *Manager) waitForDevServerExec(ctx context.Context, ex sandbox.Executor,
 // --- internals ---
 
 // waitForDevServer polls the dev port from inside the container until it
-// answers an HTTP request, or the timeout elapses. On timeout it inspects
-// the dev log for the port Vite actually bound (e.g. it fell back to 5173
-// because the app's vite.config server.port was rewritten) and returns an
-// actionable error instead of letting Up report a dead "running" preview.
+// answers an HTTP request, the process exits early (fail-fast), ctx is
+// canceled, or the timeout elapses.
 func (m *Manager) waitForDevServer(ctx context.Context, sb *sandbox.DockerSandbox, port int, timeout time.Duration) error {
-	// --max-time must comfortably exceed an SSR dev server's cold-compile
-	// time for the first request (vite+nitro takes tens of seconds): with a
-	// short cap every probe aborts mid-compile and the server never gets to
-	// answer, even though it's healthy.
-	probe := fmt.Sprintf(
-		`curl -s --noproxy '*' -o /dev/null -w '%%{http_code}' --max-time 60 http://127.0.0.1:%d/ 2>/dev/null || echo 000`,
-		port)
-	deadline := timeout
-	const step = 3 * time.Second
-	for waited := time.Duration(0); waited < deadline; waited += step {
-		out, _ := sb.Exec(ctx, probe, "/workspace")
-		code := strings.TrimSpace(out)
-		// Any real HTTP response means the dev server is up and the
-		// published port reaches it — INCLUDING 5xx. A coding agent's
-		// half-finished edit makes SSR templates answer 500; that's a
-		// build error the user fixes via more chat, not a dead preview.
-		// Treating it as "not up" would 5-min-timeout the whole boot and
-		// hide the very error overlay the user needs to see. Only "000"
-		// (curl couldn't connect at all) keeps waiting.
-		if len(code) == 3 && code[0] >= '2' && code[0] <= '5' {
-			return nil
+	const chunkSec = 45
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		// Cheap sleep without importing a timer into the loop body: a
-		// no-op exec that blocks ~step. `sleep` exists in the image.
-		_, _ = sb.Exec(ctx, fmt.Sprintf("sleep %d", int(step.Seconds())), "/workspace")
+		rem := int(time.Until(deadline).Seconds())
+		if rem < 1 {
+			rem = 1
+		}
+		if rem > chunkSec {
+			rem = chunkSec
+		}
+		out, _ := sb.Exec(ctx, buildDevWaitLoopCommand(port, rem), "/workspace")
+		status := strings.TrimSpace(out)
+		if strings.HasPrefix(status, "UP:") {
+			code := strings.TrimPrefix(status, "UP:")
+			if len(code) == 3 && code[0] >= '2' && code[0] <= '5' {
+				return nil
+			}
+		}
+		if status == "EXITED" {
+			logTail, _ := sb.Exec(ctx, "tail -n 40 "+devLogPath+" 2>/dev/null", "/workspace")
+			return fmt.Errorf("dev server exited before listening on port %d. Log tail:\n%s",
+				port, tail(strings.TrimSpace(logTail), 800))
+		}
 	}
 	// Timed out — figure out what actually happened.
 	logTail, _ := sb.Exec(ctx, "tail -n 40 "+devLogPath+" 2>/dev/null", "/workspace")
@@ -882,15 +1302,14 @@ func detectVitePort(log string) int {
 	return 0
 }
 
-func (m *Manager) startDevServer(ctx context.Context, sb *sandbox.DockerSandbox, devCmd string) error {
+func (m *Manager) startDevServer(ctx context.Context, sb *sandbox.DockerSandbox, devCmd string, freshLog bool) error {
 	if devCmd == "" {
 		return errors.New("template DevCmd is empty")
 	}
-	// nohup + & so the dev server outlives this docker exec; tee output
-	// to the log file for Logs(). setsid keeps it off our process group.
-	wrapped := fmt.Sprintf("setsid sh -c %s >> %s 2>&1 < /dev/null & echo started",
-		shellSingleQuote(devCmd), devLogPath)
-	_, err := sb.Exec(ctx, wrapped, "/workspace")
+	// setsid + & so the dev server outlives this docker exec; tee output
+	// to the log file for Logs() and record the PID so waitForDevServer
+	// fails fast if it exits early.
+	_, err := sb.Exec(ctx, buildDevLaunchCommand(devCmd, freshLog), "/workspace")
 	return err
 }
 

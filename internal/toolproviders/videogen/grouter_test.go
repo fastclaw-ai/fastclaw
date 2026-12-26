@@ -70,3 +70,53 @@ func TestGRouterVideoGenerationAsyncPolling(t *testing.T) {
 		t.Fatalf("resp videos = %+v", resp.Videos)
 	}
 }
+
+func TestGRouterVideoGenerationReferenceVideos(t *testing.T) {
+	var postBody map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/videos/generations" {
+			_ = json.NewDecoder(r.Body).Decode(&postBody)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": "completed",
+				"result": map[string]any{"video_url": "https://cdn.example.com/edited.mp4"},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	g := &GRouter{HTTPClient: srv.Client(), PollInterval: 5 * time.Millisecond}
+	_, err := g.Execute(context.Background(), toolproviders.Request{
+		Args: map[string]any{
+			"prompt":       "replace the tiger with a lion",
+			"aspect_ratio": "3:4",
+			"duration":     10,
+			"image_urls":   []string{"data:image/png;base64,SCENE"},
+			"video_urls":   []string{"data:video/mp4;base64,PREV"},
+		},
+		Config: toolproviders.ProviderConfig{
+			APIKey:   "gr_key",
+			Endpoint: srv.URL + "/v1",
+			Model:    "happy-wan",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if _, exists := postBody["first_image_url"]; exists {
+		t.Fatalf("first_image_url must not be combined with reference inputs: %+v", postBody)
+	}
+	if _, exists := postBody["last_image_url"]; exists {
+		t.Fatalf("last_image_url must not be combined with reference inputs: %+v", postBody)
+	}
+	vidRefs, _ := postBody["reference_video_urls"].([]any)
+	if len(vidRefs) != 1 || vidRefs[0] != "data:video/mp4;base64,PREV" {
+		t.Fatalf("reference_video_urls = %+v", postBody["reference_video_urls"])
+	}
+	imgRefs, _ := postBody["reference_image_urls"].([]any)
+	if len(imgRefs) != 1 || imgRefs[0] != "data:image/png;base64,SCENE" {
+		t.Fatalf("reference_image_urls = %+v", postBody["reference_image_urls"])
+	}
+}
