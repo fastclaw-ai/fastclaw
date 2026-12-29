@@ -1,6 +1,9 @@
 // Shared server-only client. Source: fastclaw/sdk/turns.ts
 import { createHmac, timingSafeEqual } from 'node:crypto';
 
+import { getTurnCredentials } from './turn-credentials';
+import { withinTurn } from './turn-fetch';
+
 export interface TurnJob {
   kind: string;
   user: string;
@@ -16,25 +19,15 @@ export interface TurnInfo {
   cancel?: string;
 }
 
-function settings() {
-  const {
-    FASTCLAW_TURN_URL: url,
-    FASTCLAW_TURN_APP: app,
-    FASTCLAW_TURN_SECRET: secret,
-  } = process.env;
-  if (!url && !app && !secret) return null;
-  if (
-    !url ||
-    !app ||
-    !secret ||
-    secret.length < 32 ||
-    new URL(url).protocol !== 'https:' ||
-    new URL(url).origin !== url
-  )
-    throw new Error('Invalid FastClaw turn settings');
-  return { url, app, secret };
+interface Runner {
+  create(input: { id: string; params: { id: string } }): Promise<unknown>;
 }
-export const sharedTurns = () => Boolean(settings());
+function runner() {
+  return (
+    globalThis as typeof globalThis & { __CF_ENV__?: { TURN_RUNNER?: Runner } }
+  ).__CF_ENV__?.TURN_RUNNER;
+}
+export const sharedTurns = () => Boolean(runner());
 
 async function call(
   path: string,
@@ -42,17 +35,31 @@ async function call(
   value?: unknown,
   stream = false
 ) {
-  const cfg = settings();
-  if (!cfg) throw new Error('FastClaw turns disabled');
-  const res = await fetch(cfg.url + '/v1/turns' + path, {
+  if (!sharedTurns()) throw new Error('FastClaw turns disabled');
+  const { baseUrl, apiKey } = await getTurnCredentials();
+  const url = baseUrl.trim().replace(/\/+$/, '');
+  if (
+    !apiKey.trim() ||
+    !url ||
+    new URL(url).protocol !== 'https:' ||
+    new URL(url).origin !== url
+  )
+    throw new Error(
+      'FastClaw turns require an HTTPS origin and a user API key'
+    );
+  const binary = value instanceof Uint8Array;
+  const res = await fetch(url + '/v1/turn-runs' + path, {
     method,
     redirect: 'manual',
     headers: {
-      Authorization: 'Bearer ' + cfg.secret,
-      'X-Turn-App': cfg.app,
-      'Content-Type': 'application/json',
+      Authorization: 'Bearer ' + apiKey.trim(),
+      'Content-Type': binary ? 'application/octet-stream' : 'application/json',
     },
-    body: value === undefined ? undefined : JSON.stringify(value),
+    body: binary
+      ? (value as BodyInit)
+      : value === undefined
+        ? undefined
+        : JSON.stringify(value),
     ...(stream
       ? {}
       : { signal: AbortSignal.timeout(path === '/batch' ? 10000 : 7000) }),
@@ -84,11 +91,51 @@ export async function cancelSharedTurn(user: string, session: string) {
   await (await call('/' + turn.id, 'DELETE')).json();
   return true;
 }
-export async function submitTurn(job: TurnJob) {
-  const result = (await (await call('', 'POST', job)).json()) as { id: string };
-  if (!/^[a-zA-Z0-9_-]{1,64}$/.test(result.id))
+// A gateway credential alone must never authorize a forged product session.
+// Authenticate the local envelope with the existing site auth secret. This
+// tag stays inside the queued data and is never used for API authentication.
+function tag(data: string) {
+  const secret = process.env.AUTH_SECRET;
+  if (!secret) throw new Error('Missing site AUTH_SECRET');
+  return createHmac('sha256', secret)
+    .update('product-turn-v1\0')
+    .update(data)
+    .digest('hex');
+}
+
+function schedule(id: string, recover = false) {
+  if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(id))
     throw new Error('Invalid FastClaw job ID');
-  return result.id;
+  return runner()!.create({
+    id: recover ? id + '-' + Math.floor(Date.now() / 60000) : id,
+    params: { id },
+  });
+}
+
+export async function recoverTurns() {
+  if (!sharedTurns()) return;
+  const ids = (await (await call('/pending')).json()) as string[];
+  for (let i = 0; i < ids.length; i += 5)
+    await Promise.all(ids.slice(i, i + 5).map((id) => schedule(id, true)));
+}
+
+export async function submitTurn(job: TurnJob) {
+  const data = JSON.stringify({ job, issued: Date.now() });
+  const { id, created } = (await (
+    await call('', 'POST', { ...job, payload: { data, tag: tag(data) } })
+  ).json()) as { id: string; created: boolean };
+  if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(id))
+    throw new Error('Invalid FastClaw job ID');
+  if (created) {
+    // The Redis reservation is durable. A scheduled scan covers the gap
+    // between accepting it and starting the Workflow.
+    try {
+      await schedule(id);
+    } catch {
+      console.warn('[turn] queued for cron recovery', id);
+    }
+  }
+  return id;
 }
 export async function relayTurn(id: string, offset = 0) {
   const res = await call(
@@ -122,38 +169,11 @@ export async function launchStream(job: TurnJob) {
   }
 }
 
-// Keep an actual response open during non-interactive jobs. No untracked
-// promise or dependency on the lifetime of the incoming browser/webhook.
-export function backgroundResponse(work: Promise<unknown>) {
-  return new Response(
-    new ReadableStream({
-      async start(controller) {
-        const ping = setInterval(() => {
-          try {
-            controller.enqueue(new Uint8Array([32]));
-          } catch {
-            clearInterval(ping);
-          }
-        }, 10000);
-        try {
-          await work;
-          controller.enqueue(new TextEncoder().encode('true'));
-          controller.close();
-        } catch (err) {
-          console.error('[turn] execution failed', err);
-          controller.error(new Error('Turn failed'));
-        } finally {
-          clearInterval(ping);
-        }
-      },
-    }),
-    {
-      headers: {
-        'Content-Type': 'application/json',
-        'Cache-Control': 'no-store',
-      },
-    }
-  );
+// For IM and scheduled jobs, await the existing business handler inside
+// the Workflow step. Its execution is independent of the webhook response.
+export async function backgroundResponse(work: Promise<unknown>) {
+  await work;
+  return Response.json(true);
 }
 
 // Controls stay in the execution request so an abort reaches the original
@@ -196,55 +216,143 @@ export function monitorTurn(
   void done.then(clear, clear);
 }
 
-export async function receiveTurn(
-  req: Request,
-  execute: (job: TurnJob, id: string) => Promise<Response>
-) {
-  const cfg = settings();
-  if (!cfg || req.method !== 'POST') return new Response(null, { status: 404 });
-  const sig = req.headers.get('x-turn-signature') || '';
-  if (
-    !/^[0-9a-f]{64}$/.test(sig) ||
-    Number(req.headers.get('content-length') || 0) > 1024
-  )
-    return new Response(null, { status: 401 });
-  const reader = req.body?.getReader();
-  if (!reader) return new Response(null, { status: 401 });
-  const bytes = new Uint8Array(1024);
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (size + value.length > bytes.length) {
-      await reader.cancel();
-      return new Response(null, { status: 413 });
-    }
-    bytes.set(value, size);
-    size += value.length;
-  }
-  const body = new TextDecoder().decode(bytes.subarray(0, size));
-  const expected = createHmac('sha256', cfg.secret).update(body).digest();
-  if (!timingSafeEqual(expected, Buffer.from(sig, 'hex')))
-    return new Response(null, { status: 401 });
-  const { id, phase, time } = JSON.parse(body);
-  if (
-    !/^[A-Za-z0-9_-]{1,64}$/.test(id) ||
-    !Number.isFinite(+time) ||
-    Math.abs(Date.now() / 1000 - time) > 120
-  )
-    return new Response(null, { status: 401 });
-  // Settlement is part of execution, never repeat it on completion delivery.
-  if (phase !== 'execute') {
-    if (phase === 'failed')
-      console.warn('[turn] FastClaw reported failure', id);
-    return new Response(null, { status: 204 });
-  }
-  const job = (await (
-    await call('/' + id + '/claim', 'POST')
-  ).json()) as TurnJob;
-  return execute(job, id);
-}
-
 export async function batchMessages<T>(key: string, message: T): Promise<T[]> {
   return (await call('/batch', 'POST', { key, message })).json();
+}
+
+// Publish the product-specific SSE (including files, tools and billing)
+// separately from the raw, resumable FastClaw completion streams.
+async function publish(id: string, res: Response) {
+  const reader = res.body?.getReader();
+  let offset = 0;
+  const mime = res.headers.get('content-type')?.startsWith('text/event-stream')
+    ? 'sse'
+    : 'json';
+  async function send(bytes: Uint8Array) {
+    const path =
+      '/' +
+      id +
+      '/output?offset=' +
+      offset +
+      '&code=' +
+      res.status +
+      '&format=' +
+      mime;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await (await call(path, 'POST', bytes)).json();
+        break;
+      } catch (err) {
+        if (attempt === 2) throw err;
+      }
+    }
+    offset += bytes.byteLength;
+  }
+  if (!reader) {
+    await send(new Uint8Array());
+    return;
+  }
+  let pending: Uint8Array[] = [];
+  let size = 0;
+  let last = 0;
+  let sending: Promise<void> | undefined;
+  let failure: unknown;
+  function flush() {
+    if (!size || sending || failure) return;
+    const buffer = new Uint8Array(size);
+    let i = 0;
+    for (const chunk of pending) {
+      buffer.set(chunk, i);
+      i += chunk.length;
+    }
+    pending = [];
+    size = 0;
+    last = Date.now();
+    sending = send(buffer)
+      .catch((err) => {
+        failure = err;
+      })
+      .finally(() => {
+        sending = undefined;
+      });
+  }
+  const timer = setInterval(flush, 350);
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      // Drain the local handler to let it settle even if replay storage fails.
+      if (failure) continue;
+      for (let n = 0; n < value.length; n += 262144) {
+        const chunk = value.subarray(n, n + 262144);
+        size += chunk.length;
+        pending.push(chunk);
+        if (size >= 524288) {
+          await sending;
+          flush();
+        } else if (Date.now() - last >= 350) flush();
+      }
+    }
+  } finally {
+    clearInterval(timer);
+    await sending;
+  }
+  flush();
+  await sending;
+  if (failure) throw failure;
+  if (!offset) await send(new Uint8Array());
+}
+
+export async function finishTurn(id: string, state: 'completed' | 'failed') {
+  await (await call('/' + id + '/finish?state=' + state, 'POST')).json();
+}
+
+export async function pullTurn(
+  id: string,
+  execute: (job: TurnJob, id: string) => Promise<Response>
+) {
+  const claimed = await call('/' + id + '/claim', 'POST').catch((err) => {
+    if (err.status === 409 || err.status === 404) return null;
+    throw err;
+  });
+  if (!claimed) return 'skipped';
+  try {
+    const envelope = (await claimed.json()) as TurnJob;
+    const { data, tag: signature } = envelope.payload as {
+      data: string;
+      tag: string;
+    };
+    if (
+      typeof data !== 'string' ||
+      typeof signature !== 'string' ||
+      !/^[a-f0-9]{64}$/.test(signature) ||
+      !timingSafeEqual(
+        Buffer.from(tag(data), 'hex'),
+        Buffer.from(signature, 'hex')
+      )
+    )
+      throw new Error('Invalid job');
+    const { job, issued } = JSON.parse(data) as {
+      job: TurnJob;
+      issued: number;
+    };
+    if (
+      !Number.isFinite(issued) ||
+      Math.abs(Date.now() - issued) > 31 * 60000 ||
+      job.nonce !== envelope.nonce ||
+      job.user !== envelope.user ||
+      job.session !== envelope.session ||
+      job.kind !== envelope.kind
+    )
+      throw new Error('Invalid job scope');
+    const ok = await withinTurn(id, async () => {
+      const res = await execute(job, id);
+      await publish(id, res);
+      return res.ok;
+    });
+    return ok ? 'completed' : 'failed';
+  } catch {
+    console.error('[turn] product processing failed', id);
+    return 'failed';
+  }
 }

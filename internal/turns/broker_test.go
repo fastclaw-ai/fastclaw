@@ -2,163 +2,164 @@ package turns
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"github.com/redis/go-redis/v9"
-	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/fastclaw-ai/fastclaw/internal/auth"
+	"github.com/fastclaw-ai/fastclaw/internal/turns/testutil"
+	"github.com/redis/go-redis/v9"
 )
 
-func isolatedRedis(t *testing.T) *redis.Client {
+func request(b *Broker, key, method, path, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, "/v1/"+path, strings.NewReader(body))
+	req = req.WithContext(auth.WithIdentity(req.Context(), auth.Identity{AuthMethod: "apikey", UserID: "acct", APIKeyID: key, APIKeyType: "user"}))
+	w := httptest.NewRecorder()
+	b.ServeHTTP(w, req)
+	return w
+}
+func resultID(t *testing.T, w *httptest.ResponseRecorder) string {
 	t.Helper()
-	if _, e := exec.LookPath("redis-server"); e != nil {
-		t.Skip("redis-server not installed")
+	var got struct{ ID string }
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.ID == "" {
+		t.Fatalf("bad submission %d %s", w.Code, w.Body)
 	}
-	dir, err := os.MkdirTemp("/tmp", "turns-")
-	if err != nil {
-		t.Fatal(err)
+	return got.ID
+}
+func TestDetachedCompletion(t *testing.T) {
+	for _, kind := range []string{"chat", "group"} {
+		t.Run(kind, func(t *testing.T) {
+			db := testutil.Redis(t)
+			started, release := make(chan struct{}), make(chan struct{})
+			b, _ := New(db, "test", func(w http.ResponseWriter, r *http.Request) {
+				want := "/v1/chat/completions"
+				if kind == "group" {
+					want = "/v1/group-chat/completions"
+				}
+				ident, _ := auth.FromContext(r.Context())
+				if r.URL.Path != want || r.Header.Get("Authorization") != "" || r.Header.Get("X-Fastclaw-End-User") != "alice" || ident.APIKeyID != "one" {
+					t.Error("incorrect native request")
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, "data: first\n\n")
+				w.(http.Flusher).Flush()
+				close(started)
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					t.Error("aborted with subscriber")
+					return
+				case <-time.After(time.Second * 4):
+					return
+				}
+				fmt.Fprint(w, "data: second\n\n")
+			})
+			body := fmt.Sprintf(`{"user":"alice","session":"a","kind":%q,"nonce":"n","payload":{"stream":true}}`, kind)
+			id := resultID(t, request(b, "one", "POST", "turns", body))
+			select {
+			case <-started:
+			case <-time.After(3 * time.Second):
+				t.Fatal("missing run")
+			}
+			if request(b, "two", "GET", "turns/"+id, "").Code != 404 {
+				t.Fatal("cross-key access")
+			}
+			if request(b, "one", "POST", "turns/"+id+"/claim", "").Code != 404 {
+				t.Fatal("native job exposed")
+			}
+			if resultID(t, request(b, "one", "POST", "turns", body)) != id {
+				t.Fatal("idempotency")
+			}
+			if request(b, "one", "POST", "turns", strings.Replace(body, `"n"`, `"other"`, 1)).Code != 409 {
+				t.Fatal("session lock")
+			}
+			if request(b, "one", "GET", "turns?user=bob&session=a", "").Body.String() != "null\n" {
+				t.Fatal("cross-user lookup")
+			}
+			close(release)
+			if got := request(b, "one", "GET", "turns/"+id+"/stream", "").Body.String(); got != "data: first\n\ndata: second\n\n" {
+				t.Fatal(got)
+			}
+			if got := request(b, "one", "GET", "turns/"+id+"/stream?offset=13", "").Body.String(); got != "data: second\n\n" {
+				t.Fatal(got)
+			}
+			if !strings.Contains(request(b, "one", "GET", "turns/"+id, "").Body.String(), "completed") {
+				t.Fatal("missing result")
+			}
+		})
 	}
-	t.Cleanup(func() { os.RemoveAll(dir) })
-	socket := filepath.Join(dir, "test.sock")
-	cmd := exec.Command("redis-server", "--port", "0", "--unixsocket", socket, "--save", "", "--appendonly", "no", "--dir", dir)
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	db := redis.NewClient(&redis.Options{Network: "unix", Addr: socket})
-	t.Cleanup(func() { db.Close(); cmd.Process.Kill(); cmd.Wait() })
-	for i := 0; i < 80; i++ {
-		if db.Ping(context.Background()).Err() == nil {
-			return db
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	t.Fatal("Redis unavailable")
-	return nil
 }
 
-func TestBroker(t *testing.T) {
-	db := isolatedRedis(t)
-	const secret = "test-only-product-credential-0000000000"
+func TestProductPull(t *testing.T) {
+	db := testutil.Redis(t)
 	started := make(chan struct{})
-	finishRun := make(chan struct{})
-	complete := make(chan string, 1)
-	var broker *Broker
-	request := func(app, method, path, body string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(method, "/v1/turns"+path, strings.NewReader(body))
-		req.Header.Set("X-Turn-App", app)
-		req.Header.Set("Authorization", "Bearer "+secret)
-		w := httptest.NewRecorder()
-		broker.ServeHTTP(w, req)
-		return w
+	stopped := make(chan struct{})
+	b, _ := New(db, "test", func(w http.ResponseWriter, r *http.Request) { close(started); <-r.Context().Done(); close(stopped) })
+	body := `{"user":"u","session":"s","nonce":"n","kind":"direct","payload":{}}`
+	path := "turn-runs/" + resultID(t, request(b, "k", "POST", "turn-runs", body))
+	id := strings.TrimPrefix(path, "turn-runs/")
+	db.ZAdd(context.Background(), b.prefix+"{"+digest("acct", "k")+"}:product:due", redis.Z{Member: id, Score: 0})
+	if !strings.Contains(request(b, "k", "GET", "turn-runs/pending", "").Body.String(), id) {
+		t.Fatal("cron could not discover unclaimed job")
 	}
-	callback := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
-		mac := hmac.New(sha256.New, []byte(secret))
-		mac.Write(raw)
-		if hex.EncodeToString(mac.Sum(nil)) != r.Header.Get("X-Turn-Signature") {
-			t.Error("bad signature")
-			return
-		}
-		var evt map[string]string
-		json.Unmarshal(raw, &evt)
-		if evt["phase"] != "execute" {
-			complete <- evt["phase"]
-			return
-		}
-		path := "/" + evt["id"] + "/claim"
-		if request("one", "POST", path, "").Code != 200 || request("one", "POST", path, "").Code != 409 {
-			t.Error("claim must be single use")
-		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprint(w, "data: first\n\n")
-		w.(http.Flusher).Flush()
-		close(started)
-		select {
-		case <-finishRun:
-		case <-time.After(4 * time.Second):
-		}
-		fmt.Fprint(w, "data: second\n\n")
-	}))
-	defer callback.Close()
-	var err error
-	broker, err = New(db, "test", fmt.Sprintf(`{"one":{"origin":%q,"secret":%q},"two":{"origin":%q,"secret":"test-only-second-credential-111111111111"}}`, callback.URL, secret, callback.URL))
-	if err != nil {
-		t.Fatal(err)
+	if request(b, "k", "POST", path+"/claim", "").Code != 200 || request(b, "k", "POST", path+"/claim", "").Code != 409 {
+		t.Fatal("single-use claim")
 	}
-	broker.client.Transport = callback.Client().Transport
-	body := `{"user":"alice","session":"a","kind":"group","nonce":"n","payload":{"ok":true}}`
-	out := request("one", "POST", "", body)
-	var meta map[string]string
-	if json.Unmarshal(out.Body.Bytes(), &meta) != nil || meta["id"] == "" {
-		t.Fatal(out.Body)
+	if strings.Contains(request(b, "k", "GET", "turn-runs/pending", "").Body.String(), id) {
+		t.Fatal("duplicate cron dispatch")
 	}
-	id := "/" + meta["id"]
+	for i := 0; i < 2; i++ {
+		if request(b, "k", "POST", path+"/output?offset=0&code=200", "abc").Code != 200 {
+			t.Fatal("retry")
+		}
+	}
+	if request(b, "k", "POST", path+"/output?offset=0&code=200", "def").Code != 409 {
+		t.Fatal("unexpected overwrite")
+	}
+	child := resultID(t, request(b, "k", "POST", "turns", fmt.Sprintf(`{"kind":"chat","user":"u","session":"s","nonce":"n","parent":%q,"payload":{}}`, id)))
 	select {
 	case <-started:
-	case <-time.After(4 * time.Second):
-		t.Fatal("worker didn't start")
+	case <-time.After(3 * time.Second):
+		t.Fatal("not started")
 	}
-	if request("two", "GET", id, "").Code != 401 {
-		t.Fatal("cross-app access")
-	}
-	if request("one", "POST", "", body).Body.String() != out.Body.String() {
-		t.Fatal("not idempotent")
-	}
-	if request("one", "POST", "", strings.Replace(body, `"n"`, `"other"`, 1)).Code != 409 {
-		t.Fatal("concurrent run admitted")
-	}
-	if request("one", "GET", "?user=bob&session=a", "").Body.String() != "null\n" {
-		t.Fatal("cross-user access")
-	}
-	request("one", "POST", id+"/snapshot", `{"title":"ok"}`)
-	if !strings.Contains(request("one", "GET", "?user=alice&session=a", "").Body.String(), "snapshot") {
-		t.Fatal("missing live snapshot")
-	}
-	request("one", "DELETE", id, "")
-	if !strings.Contains(request("one", "GET", id, "").Body.String(), "cancel") {
-		t.Fatal("missing cancel")
-	}
-	close(finishRun)
+	request(b, "k", "DELETE", path, "")
 	select {
-	case phase := <-complete:
-		if phase != "cancelled" {
-			t.Fatal(phase)
-		}
-	case <-time.After(4 * time.Second):
-		t.Fatal("no notification")
+	case <-stopped:
+	case <-time.After(3 * time.Second):
+		t.Fatal("cancel not propagated")
 	}
-	if got := request("one", "GET", id+"/stream", "").Body.String(); got != "data: first\n\ndata: second\n\n" {
+	if request(b, "k", "GET", "turns/"+child+"/stream", "").Code == 200 {
+		t.Fatal("cancelled result")
+	}
+	request(b, "k", "POST", path+"/finish?state=completed", "")
+	if got := request(b, "k", "GET", path+"/stream", "").Body.String(); got != "abc" {
 		t.Fatal(got)
 	}
-	if got := request("one", "GET", id+"/stream?offset=13", "").Body.String(); got != "data: second\n\n" {
-		t.Fatal(got)
+	if !strings.Contains(request(b, "k", "GET", path, "").Body.String(), "cancelled") {
+		t.Fatal("cancel lost")
 	}
-	if request("one", "GET", "?user=alice&session=a", "").Body.String() != "null\n" {
+	if request(b, "k", "GET", "turn-runs?user=u&session=s", "").Body.String() != "null\n" {
 		t.Fatal("session still locked")
 	}
 }
-
-func TestRejectUnsafeOrigins(t *testing.T) {
-	db := &redis.Client{}
-	for _, origin := range []string{"http://example.com", "https://evil@example.com", "https://example.com/path"} {
-		if _, err := New(db, "x", fmt.Sprintf(`{"app":{"origin":%q,"secret":"12345678901234567890123456789012"}}`, origin)); err == nil {
-			t.Fatal(origin)
+func TestRejectUnsupportedCaller(t *testing.T) {
+	b := &Broker{}
+	for _, typ := range []string{"agent", "admin", ""} {
+		req := httptest.NewRequest("GET", "/v1/turns", nil)
+		w := httptest.NewRecorder()
+		b.ServeHTTP(w, req.WithContext(auth.WithIdentity(req.Context(), auth.Identity{UserID: "user", AuthMethod: "apikey", APIKeyID: "one", APIKeyType: typ})))
+		if w.Code != 403 {
+			t.Fatal("unexpected access")
 		}
 	}
 }
 
 func TestIMCBatchAcrossReplicas(t *testing.T) {
-	db := isolatedRedis(t)
+	db := testutil.Redis(t)
 	results := make(chan string, 2)
 	submit := func(text string) {
 		b := &Broker{db: db}

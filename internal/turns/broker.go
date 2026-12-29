@@ -1,36 +1,31 @@
-// Package turns owns detached product runs. FastClaw keeps the product's
-// signed execution request open even when every browser has disconnected.
-// Products keep their existing policy, streaming transforms and settlement.
+// Package turns runs native completions independently of their HTTP readers.
+// A separate turn-run holds the product's orchestration, UI replay and
+// settlement state. Both APIs are pull-only and scoped to a User key ID.
 package turns
 
 import (
-	"bytes"
-	"context"
-	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
-	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/fastclaw-ai/fastclaw/internal/auth"
+	"github.com/fastclaw-ai/fastclaw/internal/drain"
+	"github.com/fastclaw-ai/fastclaw/internal/users"
 	"github.com/redis/go-redis/v9"
 )
 
-type App struct{ Origin, Secret string }
 type Broker struct {
-	db     *redis.Client
-	apps   map[string]App
-	client *http.Client
-	prefix string
+	db      *redis.Client
+	execute http.HandlerFunc
+	prefix  string
 }
 
 var name = regexp.MustCompile("^[a-zA-Z0-9_-]{1,64}$")
@@ -39,28 +34,17 @@ const lifetime = 30 * time.Minute
 const retention = time.Hour
 const maxStream = 16 << 20
 
-func New(db *redis.Client, prefix, raw string) (*Broker, error) {
-	if db == nil {
-		return nil, errors.New("turns require Redis")
+func New(db *redis.Client, prefix string, execute http.HandlerFunc) (*Broker, error) {
+	if db == nil || execute == nil {
+		return nil, errors.New("turns require Redis and a completion handler")
 	}
-	b := &Broker{db: db, prefix: prefix + ":turns:", client: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
-	if json.Unmarshal([]byte(raw), &b.apps) != nil || len(b.apps) == 0 {
-		return nil, errors.New("invalid FASTCLAW_TURN_APPS")
-	}
-	seen := map[string]bool{}
-	for id, a := range b.apps {
-		u, err := url.Parse(a.Origin)
-		if !name.MatchString(id) || err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || a.Origin != "https://"+u.Host || len(a.Secret) < 32 || seen[a.Secret] {
-			return nil, errors.New("invalid turn app origin, name or secret")
-		}
-		seen[a.Secret] = true
-	}
-	return b, nil
+	return &Broker{db: db, prefix: prefix + ":turns:", execute: execute}, nil
 }
 
 type job struct {
-	User, Session, Kind, Nonce string
-	Payload                    json.RawMessage
+	User, Session, Kind, Nonce         string
+	Payload                            json.RawMessage
+	Parent, Agent, SessionKey, Channel string
 }
 
 func digest(parts ...string) string {
@@ -83,10 +67,13 @@ if old then return old end
 if redis.call('EXISTS',KEYS[2])==1 then return 'busy' end
 redis.call('SET',KEYS[1],ARGV[1],'EX',ARGV[4])
 redis.call('SET',KEYS[2],ARGV[1],'EX',ARGV[5])
-redis.call('SET',KEYS[3],ARGV[2],'EX',ARGV[5])
-redis.call('HSET',KEYS[4],'state','queued','kind',ARGV[6],'user',ARGV[7],'session',ARGV[8])
+if ARGV[10]=='queued' then redis.call('SET',KEYS[3],ARGV[2],'EX',ARGV[5]) end
+redis.call('HSET',KEYS[4],'state',ARGV[10],'kind',ARGV[6],'user',ARGV[7],'session',ARGV[8],'deadline',ARGV[9])
 redis.call('EXPIRE',KEYS[4],ARGV[4])
-redis.call('ZADD',KEYS[5],ARGV[3],ARGV[1])
+if ARGV[10]=='queued' then
+ redis.call('ZADD',KEYS[5],ARGV[3],ARGV[1])
+ redis.call('EXPIRE',KEYS[5],ARGV[4])
+end
 redis.call('ZADD',KEYS[6],ARGV[9],ARGV[1])
 redis.call('EXPIRE',KEYS[6],ARGV[5])
 return ARGV[1]`)
@@ -96,6 +83,7 @@ local data=redis.call('GET',KEYS[1])
 if not data then return nil end
 redis.call('DEL',KEYS[1])
 redis.call('HSET',KEYS[2],'state','running')
+redis.call('ZREM',KEYS[3],ARGV[1])
 return data`)
 var cancelTurn = redis.NewScript(`
 local state=redis.call('HGET',KEYS[1],'state')
@@ -106,6 +94,9 @@ if state=='queued' or state=='running' then
 end
 return 0`)
 var finish = redis.NewScript(`
+local state=redis.call('HGET',KEYS[4],'state')
+if state~='running' and state~='queued' then return 0 end
+if redis.call('HGET',KEYS[4],'cancel') then ARGV[2]='cancelled' end
 if redis.call('GET',KEYS[1])==ARGV[1] then redis.call('DEL',KEYS[1]) end
 redis.call('ZREM',KEYS[2],ARGV[1])
 redis.call('ZREM',KEYS[3],ARGV[1])
@@ -115,16 +106,47 @@ return 1`)
 
 func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	app := r.Header.Get("X-Turn-App")
-	a, ok := b.apps[app]
-	if !ok || !hmac.Equal([]byte(r.Header.Get("Authorization")), []byte("Bearer "+a.Secret)) {
-		http.Error(w, "unauthorized", 401)
+	ident, ok := auth.FromContext(r.Context())
+	if !ok || ident.AuthMethod != "apikey" || ident.APIKeyType != users.APIKeyTypeUser || ident.ReadOnly() || ident.EndUser != "" {
+		http.Error(w, "a user API key is required", 403)
 		return
 	}
-	p := b.prefix + "{" + app + "}:"
+	// Stable across a token rotation, isolated even for keys of the same owner.
+	if ident.APIKeyID == "" || ident.AccountID() == "" {
+		http.Error(w, "missing key identity", 403)
+		return
+	}
+	base := b.prefix + "{" + digest(ident.AccountID(), ident.APIKeyID) + "}:"
+	product := strings.HasPrefix(r.URL.Path, "/v1/turn-runs")
+	prefix, p := "/v1/turns", base+"agent:"
+	if product {
+		prefix, p = "/v1/turn-runs", base+"product:"
+	}
 	c := r.Context()
 	q := r.URL.Query()
-	path := strings.TrimPrefix(r.URL.Path, "/v1/turns")
+	path := strings.TrimPrefix(r.URL.Path, prefix)
+	if product && path == "/pending" && r.Method == "GET" {
+		ids, e := b.db.ZRangeByScore(c, p+"due", &redis.ZRangeBy{Min: "-inf", Max: strconv.FormatInt(time.Now().Unix(), 10), Count: 64}).Result()
+		if e != nil {
+			unavailable(w)
+			return
+		}
+		pending := []string{}
+		for _, id := range ids {
+			n, err := b.db.Exists(c, p+id+":input").Result()
+			if err != nil {
+				unavailable(w)
+				return
+			}
+			if n == 1 {
+				pending = append(pending, id)
+			} else {
+				b.db.ZRem(c, p+"due", id)
+			}
+		}
+		respond(w, pending)
+		return
+	}
 	if path == "/batch" && r.Method == "POST" {
 		b.batch(w, r, p)
 		return
@@ -138,6 +160,30 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid job", 400)
 			return
 		}
+		if drain.Draining() {
+			unavailable(w)
+			return
+		}
+		state := "queued"
+		if !product {
+			if !validCompletion(j) {
+				http.Error(w, "invalid completion", 400)
+				return
+			}
+			if j.Parent != "" {
+				meta, e := b.db.HMGet(c, base+"product:"+j.Parent, "state", "cancel").Result()
+				if e != nil {
+					unavailable(w)
+					return
+				}
+				if meta[0] != "running" || meta[1] != nil {
+					http.Error(w, "inactive parent", 409)
+					return
+				}
+			}
+			state = "running"
+			raw = nil
+		}
 		id := rand.Text()
 		k := p + id
 		now := time.Now()
@@ -146,9 +192,9 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			p + "active:" + digest(j.User, j.Session),
 			k + ":input", k, p + "due", p + "user:" + digest(j.User),
 		}
-		result, err := submit.Run(c, b.db, keys, id, raw, now.Unix(),
+		result, err := submit.Run(c, b.db, keys, id, raw, now.Add(10*time.Second).Unix(),
 			int(retention.Seconds()), int(lifetime.Seconds())+60,
-			j.Kind, j.User, j.Session, now.Add(lifetime).Unix()).Text()
+			j.Kind, j.User, j.Session, now.Add(lifetime).Unix(), state).Text()
 		if err != nil {
 			unavailable(w)
 			return
@@ -157,10 +203,11 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "busy", 409)
 			return
 		}
-		if result == id {
-			go b.dispatch(app, id)
+		if result == id && !product {
+			done := drain.Track()
+			go func() { defer done(); b.run(ident, base, p, id, j) }()
 		}
-		respond(w, map[string]string{"id": result})
+		respond(w, map[string]any{"id": result, "created": result == id})
 		return
 	}
 	if path == "" && r.Method == "GET" {
@@ -197,6 +244,14 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	k := p + id
+	if !product && op != "" && op != "stream" && op != "result" {
+		http.NotFound(w, r)
+		return
+	}
+	if product && r.Method == "POST" && op == "output" {
+		b.output(w, r, k)
+		return
+	}
 	if r.Method == "GET" && op == "" && q.Get("control") == "1" {
 		parts, e := b.db.HMGet(c, k, "state", "cancel").Result()
 		if e != nil {
@@ -219,9 +274,27 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if expired(info["state"], info["deadline"]) {
+		if err := b.complete(p, id, "failed"); err != nil {
+			unavailable(w)
+			return
+		}
+		info["state"] = "failed"
+	}
 	switch r.Method + " " + op {
+	case "POST finish":
+		state := q.Get("state")
+		if state != "completed" && state != "failed" {
+			http.Error(w, "invalid state", 400)
+			return
+		}
+		if err := b.complete(p, id, state); err != nil {
+			unavailable(w)
+			return
+		}
+		respond(w, true)
 	case "POST claim":
-		v, e := claim.Run(c, b.db, []string{k + ":input", k}).Text()
+		v, e := claim.Run(c, b.db, []string{k + ":input", k, p + "due"}, id).Text()
 		if e == redis.Nil {
 			http.Error(w, "already claimed", 409)
 			return
@@ -233,11 +306,15 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		respond(w, json.RawMessage(v))
 	case "GET ":
 		info["id"] = id
+		info["result_path"] = prefix + "/" + id + "/result"
 		respond(w, info)
 	case "DELETE ":
 		if cancelTurn.Run(c, b.db, []string{k, k + ":input"}).Err() != nil {
 			unavailable(w)
 			return
+		}
+		if info["state"] == "queued" {
+			_ = b.complete(p, id, "cancelled")
 		}
 		respond(w, true)
 	case "POST snapshot":
@@ -251,28 +328,44 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		respond(w, true)
+	case "GET result":
+		if info["state"] == "running" || info["state"] == "queued" {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		b.stream(w, r, p, id)
 	case "GET stream":
-		b.stream(w, r, k)
+		b.stream(w, r, p, id)
 	default:
 		http.NotFound(w, r)
 	}
 }
 
-func (b *Broker) stream(w http.ResponseWriter, r *http.Request, k string) {
-	pos, _ := strconv.ParseInt(r.URL.Query().Get("offset"), 10, 64)
-	if pos < 0 || pos > maxStream {
+func (b *Broker) stream(w http.ResponseWriter, r *http.Request, p, id string) {
+	k := p + id
+	cursor := r.URL.Query().Get("offset")
+	if cursor == "" {
+		cursor = "0"
+	}
+	pos, err := strconv.ParseInt(cursor, 10, 64)
+	if err != nil || pos < 0 || pos > maxStream {
 		http.Error(w, "invalid cursor", 400)
 		return
 	}
 	started := false
 	for {
 		c := r.Context()
-		fields, e := b.db.HMGet(c, k, "state", "code", "mime").Result()
+		fields, e := b.db.HMGet(c, k, "state", "code", "mime", "deadline").Result()
 		if e != nil {
 			if !started {
 				unavailable(w)
 			}
 			return
+		}
+		if expired(fmt.Sprint(fields[0]), fmt.Sprint(fields[3])) {
+			b.complete(p, id, "failed")
+			fields[0] = "failed"
 		}
 		done := fields[0] != "queued" && fields[0] != "running"
 		if fields[1] != nil {
@@ -310,173 +403,6 @@ func (b *Broker) stream(w http.ResponseWriter, r *http.Request, k string) {
 		case <-c.Done():
 			return
 		case <-time.After(100 * time.Millisecond):
-		}
-	}
-}
-
-// A dispatch lease is retried only until the product takes its single-use
-// claim. Never silently rerun an agent or a payment after an ambiguous failure.
-var lease = redis.NewScript(`
-local due=redis.call('ZSCORE',KEYS[1],ARGV[1])
-if not due or tonumber(due)>tonumber(ARGV[2]) then return 0 end
-redis.call('ZADD',KEYS[1],ARGV[3],ARGV[1])
-return 1`)
-
-func (b *Broker) Run(ctx context.Context) {
-	ticker := time.NewTicker(3 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case now := <-ticker.C:
-			for app := range b.apps {
-				p := b.prefix + "{" + app + "}:"
-				ids, err := b.db.ZRangeByScore(ctx, p+"due", &redis.ZRangeBy{Min: "-inf", Max: strconv.FormatInt(now.Unix(), 10), Count: 64}).Result()
-				if err != nil {
-					continue
-				}
-				for _, id := range ids {
-					go b.dispatch(app, id)
-				}
-			}
-		}
-	}
-}
-
-func (b *Broker) callback(ctx context.Context, app, id, phase string) (*http.Response, error) {
-	a := b.apps[app]
-	body, _ := json.Marshal(map[string]string{"id": id, "phase": phase, "time": strconv.FormatInt(time.Now().Unix(), 10)})
-	h := hmac.New(sha256.New, []byte(a.Secret))
-	h.Write(body)
-	req, err := http.NewRequestWithContext(ctx, "POST", a.Origin+"/api/fastclaw/turn", bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("X-Turn-Signature", hex.EncodeToString(h.Sum(nil)))
-	req.Header.Set("Content-Type", "application/json")
-	return b.client.Do(req)
-}
-
-func (b *Broker) dispatch(app, id string) {
-	c, cancel := context.WithTimeout(context.Background(), lifetime)
-	defer cancel()
-	p := b.prefix + "{" + app + "}:"
-	k := p + id
-	now := time.Now().Unix()
-	n, err := lease.Run(c, b.db, []string{p + "due"}, id, now, now+30).Int()
-	if err != nil || n != 1 {
-		return
-	}
-	meta, err := b.db.HGetAll(c, k).Result()
-	if err != nil {
-		return
-	}
-	if len(meta) == 0 {
-		b.db.ZRem(c, p+"due", id)
-		return
-	}
-	state := "failed"
-	if meta["state"] == "queued" && meta["cancel"] != "1" {
-		// Renew while the signed execution request is live.
-		go func() {
-			tick := time.NewTicker(8 * time.Second)
-			defer tick.Stop()
-			for {
-				select {
-				case <-c.Done():
-					return
-				case <-tick.C:
-					b.db.ZAddXX(c, p+"due", redis.Z{Member: id, Score: float64(time.Now().Unix() + 30)})
-				}
-			}
-		}()
-		res, e := b.callback(c, app, id, "execute")
-		if e == nil {
-			defer res.Body.Close()
-			if res.StatusCode/100 != 3 && b.db.HGet(c, k, "state").Val() == "running" {
-				if e = b.capture(c, k, res); e == nil && res.StatusCode < 300 {
-					state = "completed"
-				}
-			}
-		}
-		if state == "failed" {
-			pending, e := b.db.Exists(c, k+":input").Result()
-			if e == nil && pending > 0 {
-				// An unreachable product may recover. Limit retries, so a broken
-				// origin does not hold a session for the entire retention window.
-				attempts, e := b.db.HIncrBy(c, k, "attempts", 1).Result()
-				if e != nil || attempts < 5 {
-					return
-				}
-			}
-		}
-	}
-	cancel()
-	ctx, stop := context.WithTimeout(context.Background(), 10*time.Second)
-	defer stop()
-	if b.db.HGet(ctx, k, "cancel").Val() == "1" {
-		state = "cancelled"
-	}
-	if state == "failed" {
-		slog.Warn("turn failed", "app", app, "id", id)
-	}
-	err = finish.Run(ctx, b.db, []string{p + "active:" + digest(meta["user"], meta["session"]), p + "user:" + digest(meta["user"]), p + "due", k, k + ":input"}, id, state).Err()
-	if err != nil {
-		return
-	}
-	for attempt := 0; attempt < 3; attempt++ {
-		resp, e := b.callback(ctx, app, id, state)
-		if e == nil {
-			resp.Body.Close()
-			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-				return
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(time.Duration(attempt+1) * time.Second):
-		}
-	}
-	slog.Warn("turn completion delivery failed", "app", app, "id", id)
-}
-
-func (b *Broker) capture(c context.Context, k string, res *http.Response) error {
-	mime := "application/json"
-	if strings.HasPrefix(res.Header.Get("Content-Type"), "text/event-stream") {
-		mime = "text/event-stream"
-	}
-	if err := b.db.HSet(c, k, "code", res.StatusCode, "mime", mime).Err(); err != nil {
-		return err
-	}
-	buf := make([]byte, 32768)
-	total := 0
-	for {
-		n, e := res.Body.Read(buf)
-		if n > 0 {
-			total += n
-			if total > maxStream {
-				// Finishing the product response lets it settle even if its
-				// retained output is too large for the replay window.
-				_, _ = io.Copy(io.Discard, res.Body)
-				return errors.New("turn replay limit exceeded")
-			}
-			_, err := b.db.TxPipelined(c, func(pipe redis.Pipeliner) error {
-				pipe.Append(c, k+":out", string(buf[:n]))
-				pipe.Expire(c, k+":out", retention)
-				return nil
-			})
-			if err != nil {
-				_, _ = io.Copy(io.Discard, res.Body)
-				return err
-			}
-		}
-		if e == io.EOF {
-			return nil
-		}
-		if e != nil {
-			return e
 		}
 	}
 }

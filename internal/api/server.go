@@ -83,11 +83,18 @@ func NewServer(resolver UserResolver, authResolver *auth.Resolver, gatewayCfg *c
 
 // RegisterRoutes registers API routes on the given mux.
 func (s *Server) RegisterRoutes(mux *http.ServeMux) {
-	if s.TurnBroker != nil {
-		for _, verb := range []string{"GET", "POST", "DELETE"} {
-			mux.Handle(verb+" /v1/turns", s.TurnBroker)
-			mux.Handle(verb+" /v1/turns/", s.TurnBroker)
+	turnHandler := s.authMiddleware(func(w http.ResponseWriter, r *http.Request) {
+		if s.TurnBroker == nil {
+			writeAPIError(w, http.StatusServiceUnavailable, errTypeServer, codeNotConfigured, "turns require Redis")
+			return
 		}
+		s.TurnBroker.ServeHTTP(w, r)
+	})
+	for _, verb := range []string{"GET", "POST", "DELETE"} {
+		mux.Handle(verb+" /v1/turns", turnHandler)
+		mux.Handle(verb+" /v1/turns/", turnHandler)
+		mux.Handle(verb+" /v1/turn-runs", turnHandler)
+		mux.Handle(verb+" /v1/turn-runs/", turnHandler)
 	}
 	mux.HandleFunc("/ws", s.HandleWebSocket)
 	mux.HandleFunc("OPTIONS /v1/", s.handleCORS)

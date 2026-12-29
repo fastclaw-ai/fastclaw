@@ -210,7 +210,7 @@ func runGateway(port int) error {
 	})))
 
 	env := config.LoadEnv()
-	turnApps := os.Getenv("FASTCLAW_TURN_APPS")
+	// Never allow legacy service credentials to reach child processes.
 	_ = os.Unsetenv("FASTCLAW_TURN_APPS")
 	if env.Gateway.Port > 0 {
 		port = env.Gateway.Port
@@ -286,10 +286,8 @@ func runGateway(port int) error {
 	gw.SetChatEvents(webSrv.ChatEventHub())
 
 	apiSrv := api.NewServer(&apiResolver{gw: gw}, authResolver, gwCfg)
-	var turnBroker *turns.Broker
-	if turnApps != "" {
-		db, prefix := gw.TurnRedis()
-		turnBroker, err = turns.New(db, prefix, turnApps)
+	if db, prefix := gw.TurnRedis(); db != nil {
+		turnBroker, err := turns.New(db, prefix, apiSrv.ExecuteTurn)
 		if err != nil {
 			return err
 		}
@@ -457,9 +455,6 @@ func runGateway(port int) error {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if turnBroker != nil {
-		go turnBroker.Run(ctx)
-	}
 	go func() {
 		if err := webSrv.Run(ctx); err != nil {
 			slog.Error("web server error", "error", err)

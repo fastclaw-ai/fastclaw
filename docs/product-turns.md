@@ -1,77 +1,99 @@
-# Shared product turns
+# Pull-based FastClaw turns
 
-FastClaw hosts a Redis-backed job API and a single TypeScript client in
-`sdk/turns.ts`. Product builds vendor this file at `src/server/turns.ts`
-to keep their repositories independently buildable. Copy it together with
-protocol changes and compare the files before release.
+The FastClaw gateway runs chat and AGC completions independently of HTTP
+readers. It never calls a site to execute or settle a turn. The site pulls
+the native stream, interprets its tools, saves the answer, sends any IM
+messages and applies its own billing policy. Existing billing authorization
+hooks, Trig and IM webhooks have separate purposes and remain unchanged.
 
 ## Rollout
 
-1. Configure the gateway with its existing Redis settings. Use a private
-   Redis instance with sufficient memory, persistence and no eviction of
-   live keys. Setting `FASTCLAW_REDIS_ADDR` also enables the gateway's
-   Redis message bus and channel leases. Check those before enabling Redis
-   on a previously single-node gateway. Use distinct `FASTCLAW_REDIS_PREFIX`
-   values for staging and production.
-2. Set `FASTCLAW_TURN_APPS` in the gateway secret manager. Its value is a
-   JSON object keyed by product name. Each entry contains an `origin`
-   (HTTPS only, no trailing slash, credentials or path) and a unique
-   `secret` (generate at least 32 random bytes and encode as hex).
-   Use a separate entry per product and environment. Omit the variable
-   to disable registration of the API. A configured broker requires Redis.
-3. Deploy the gateway, then the product's callback code before enabling
-   submissions. Give each product its own `FASTCLAW_TURN_APP` matching
-   the entry name and `FASTCLAW_TURN_SECRET` matching its secret.
-   `FASTCLAW_TURN_URL` is the gateway's HTTPS origin. Keep the existing
-   FastClaw API keys and billing secrets separate. Set all three turn
-   variables together. An incomplete configuration fails closed.
-4. Permit gateway POSTs to the exact product path
-   `/api/fastclaw/turn`. Preserve streaming and disable response caching
-   and proxy buffering. Stage with separate secrets, DB and callback origin.
-   Keep the callback reachable through the entire drain period.
-5. Check a browser disconnect followed by reattachment, explicit stop,
-   duplicate webhook, IM photo followed by caption, mixed-device group,
-   and one billing entry per completed turn. For rollback, drain accepted
-   jobs before clearing all three product variables. Keep the previous
-   backend available until verification is complete.
+1. Deploy this FastClaw version with private Redis, persistence, enough
+   memory and no eviction of live keys. Use a distinct
+   `FASTCLAW_REDIS_PREFIX` per environment. Setting `FASTCLAW_REDIS_ADDR`
+   also enables the gateway message bus and channel leases. Verify both
+   before moving traffic. Authenticated turn requests return 503 when
+   the broker is absent. Drain any previous preview jobs before upgrading.
+2. Use the site's existing HTTPS gateway origin and User API key. The key
+   owner and key ID isolate job data. Rotating a token in place preserves
+   access, replacing the key with a new ID does not. Use separate accounts
+   for independent agents, billing and machine ownership. Keep staging and
+   production keys separate. Restrict keys to trusted servers.
+3. Deploy each product's Worker together with the `TURN_RUNNER` Workflow
+   binding and minute Cron Trigger in its Wrangler template. Pick a unique
+   workflow name for each deployment. Retain other triggers, Hyperdrive
+   and existing secrets. The site checks its queued envelopes locally
+   using the existing `AUTH_SECRET`. No signing key or callback origin
+   needs registration at the gateway. The normal Node path is used when
+   the Workflow binding is absent.
+4. Verify disconnect, reattachment, stop, duplicate submissions, a mixed
+   group, Trig delivery, IM batching and a single settlement. Drain live
+   runs before changing site credentials or rolling back a Worker. Allow
+   current FastClaw requests to finish before shutting the gateway down.
 
-## Execution
+## Native API
 
-All broker requests carry the service-only headers `X-Turn-App` and
-`Authorization: Bearer <product secret>`. Only trusted product backends
-may call this API. Authorization of the end user, the session and device
-ownership remains with the product. Never send browser cookies or desktop
-bearer tokens in job payloads.
+Use `Authorization: Bearer <User API key>`. The submitter must verify
+end-user and conversation ownership. Never include cookies or bearer
+tokens in a payload. These endpoints require the server's User key,
+without a separate end-user header. Send the end user in the job.
 
-| Endpoint | Operation |
+```json
+{
+  "kind": "chat",
+  "user": "user-123",
+  "session": "conversation-123",
+  "sessionKey": "conversation-123",
+  "nonce": "message-123",
+  "payload": {
+    "agent_id": "agent-123",
+    "stream": true,
+    "messages": [{"role":"user","content":"Hello"}]
+  }
+}
+```
+
+| Endpoint | Behavior |
 | --- | --- |
-| POST /v1/turns | Submit `{kind,user,session,nonce,payload}`. The same user/session/nonce returns the original id. A second live nonce gets 409. |
-| GET /v1/turns?user=…&session=… | Lookup the active run. Omit session to list active sessions. |
-| GET /v1/turns/{id} | Read state and the latest snapshot. Use `?control=1` for lightweight stop polling. |
-| POST /v1/turns/{id}/claim | Atomically take the payload once. Replays return 409. |
-| POST /v1/turns/{id}/snapshot | Replace the latest live progress, up to 2 MiB. |
-| GET /v1/turns/{id}/stream | Follow the original product response or replay from a byte `offset`. Resume on a complete SSE frame boundary. |
-| DELETE /v1/turns/{id} | Request cancellation. Chat runners poll the flag. Clawbot uses its DB stop mechanism. |
-| POST /v1/turns/batch | Coalesce IM messages for a product/account/user/session after 2.5 seconds of quiet, up to 6 seconds per burst. |
+| POST /v1/turns | Returns id and created. Use kind chat or group with the matching original completion body. The sessionKey, agent and channel fields carry the supported header values. |
+| GET /v1/turns?user=…&session=… | Find the active turn. Omit session to list active session IDs. |
+| GET /v1/turns/{id} | Read state, result_path, user, session, kind and Unix deadline. |
+| GET /v1/turns/{id}/stream?offset=0 | Replay from a byte offset and follow live output. Retain any partial frame when resuming. |
+| GET /v1/turns/{id}/result | Returns 202 while running, then the captured HTTP status and body including the original SSE usage and file events. |
+| DELETE /v1/turns/{id} | Request cancellation. Closing a subscriber has no effect on execution. |
 
-The gateway signs the exact JSON bytes of `{id,phase,time}` with HMAC-SHA256
-in the hex `X-Turn-Signature` header. The product checks a 120-second
-timestamp window. In the execute phase it claims the job, runs its normal
-business handler and streams to FastClaw. This independent HTTP request owns
-the original FastClaw completion call, message persistence and billing.
-A browser only subscribes to the replay stream. The terminal notification
-(completed, cancelled or failed) acknowledges the execution outcome. It
-must never apply the charge again. A completed transport may still contain
-a product-level error.
+The same user, session and nonce return the original ID. Another live nonce
+on that session returns 409. A transport success can still include an agent
+error event. Interpret the same protocol as the synchronous endpoint.
 
-A job allows 8 MiB input, 30 minutes of execution and 16 MiB of replay.
-After the replay limit the gateway drains the producer for settlement and
-reports a failed stream. Redis retains status and idempotency for one hour
-from submission and output for an hour from the last write. Treat Redis
-contents as private message data. Unclaimed dispatches can retry up to five
-times. A lost claimed run is marked failed after lease expiry. There is
-no automatic replay of side effects or checkpoint restart. Review failures
-before resubmission. Terminal notification delivery gets three attempts.
+## Site orchestration
+
+One site run can involve multiple native turns, local tools or devices.
+The SDK reserves a run in `/v1/turn-runs` before acknowledging a webhook or
+opening browser SSE. The Workflow receives only the ID and atomically
+claims the site envelope. Normal product code runs inside the Workflow.
+The completion adapter submits each native request with a stable retry
+nonce, follows its FastClaw stream and resumes by byte offset on transport
+errors. Browser reconnection reads the separately buffered product stream
+or snapshot. Output appends check the expected byte offset. Cancelling
+a run also stops native turns linked to it.
+
+The minute cron queries `/v1/turn-runs/pending` for missed starts. Only a
+single claim succeeds, including across competing isolates. A separate
+Workflow step retries final acknowledgement without replaying product
+side effects. A browser disconnect does not stop the Workflow. A hard
+crash after claim, or loss of an executing gateway, can still interrupt
+a job. Do not blindly replay tools, IM sends or charges. Inspect the
+product records and native results before reconciling a failed run.
+
+Inputs are limited to 8 MiB including the envelope, snapshots to 2 MiB
+and each replay to 16 MiB. Runs have a 30-minute deadline. Redis retains
+status and idempotency for one hour from submission and stream data for
+one hour from the last append. Treat Redis as private message storage.
+
+Keep `sdk/turns.ts` and `sdk/turn-fetch.ts` synchronized with the copies in
+each site's `src/server/`. Copy `sdk/turn-workflow.ts` to its project root.
+The credential adapter and product handlers remain site-specific.
 
 ## Devices
 
