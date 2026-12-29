@@ -317,6 +317,7 @@ func (s *Server) HandleCreateMachinePairing(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]any{
 		"code":           code,
 		"access":         access,
+		"hubUrl":         s.aglHub.ScopedHubURL(r, scope),
 		"installCommand": s.aglHub.InstallCommandWithAccess(r, code, scope, access),
 		"expiresAt":      exp.UTC().Format(time.RFC3339),
 	})
@@ -364,7 +365,11 @@ func (s *Server) HandleListMachines(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]map[string]any, 0, len(list))
 	for i := range list {
-		out = append(out, s.machineView(&list[i]))
+		view := s.machineView(&list[i])
+		if ident.AuthMethod == "apikey" && linkEnabled(ident.AccountID()) {
+			view["home"], view["startedAt"] = s.aglHub.LinkDetails(list[i].ID)
+		}
+		out = append(out, view)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"machines": out})
 }

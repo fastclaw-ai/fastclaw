@@ -137,6 +137,7 @@ type wireMsg struct {
 }
 
 type helloMachine struct {
+	Home      string      `json:"home"`
 	MachineID string      `json:"machine_id"`
 	Hostname  string      `json:"hostname"`
 	OS        string      `json:"os"`
@@ -221,6 +222,11 @@ type response struct {
 
 // conn is one live machine link.
 type conn struct {
+	home      string
+	startedAt uint64
+	recent    []WireEvent
+	size      int
+	notify    chan struct{}
 	hub       *Hub
 	machineID string
 	userID    string
@@ -698,7 +704,7 @@ func (h *Hub) serve(ws *websocket.Conn, m *store.MachineRecord) {
 	h.applyHello(ctx, m, hello.Machine)
 
 	c := &conn{
-		hub: h, machineID: m.ID, userID: m.UserID, ws: ws,
+		home: clipN(hello.Machine.Home, 1024), startedAt: hello.Machine.StartedAt, hub: h, machineID: m.ID, userID: m.UserID, ws: ws,
 		send: make(chan []byte, 64), closed: make(chan struct{}),
 		pending: map[string]chan response{},
 	}
@@ -841,6 +847,7 @@ func (c *conn) readLoop() {
 			if msg.SessionID == "" || json.Unmarshal(msg.Event, &ev) != nil || ev.Kind == "" {
 				continue
 			}
+			c.remember(msg)
 			h.fanout(c.machineID, Event{SessionID: msg.SessionID, Seq: msg.Seq, Event: ev})
 		case "hello":
 			if msg.Machine != nil {

@@ -42,6 +42,7 @@ type UserSpaceView struct {
 
 // Server handles the OpenAI-compatible API and WebSocket gateway.
 type Server struct {
+	TurnBroker   http.Handler
 	resolver     UserResolver
 	authResolver *auth.Resolver
 	gatewayCfg   *config.GatewayCfg
@@ -56,7 +57,7 @@ type Server struct {
 	workspace workspace.Store
 	// aglHub links end users' own computers (/v1/machines, /agl). Nil
 	// leaves both off.
-	aglHub     *agl.Hub
+	aglHub *agl.Hub
 	// runtimeMgr drives coding-agent project runtimes (/v1/agents/{id}/projects/{pid}/runtime/*).
 	runtimeMgr *coderuntime.Manager
 	acpMu      sync.Mutex
@@ -82,6 +83,12 @@ func NewServer(resolver UserResolver, authResolver *auth.Resolver, gatewayCfg *c
 
 // RegisterRoutes registers API routes on the given mux.
 func (s *Server) RegisterRoutes(mux *http.ServeMux) {
+	if s.TurnBroker != nil {
+		for _, verb := range []string{"GET", "POST", "DELETE"} {
+			mux.Handle(verb+" /v1/turns", s.TurnBroker)
+			mux.Handle(verb+" /v1/turns/", s.TurnBroker)
+		}
+	}
 	mux.HandleFunc("/ws", s.HandleWebSocket)
 	mux.HandleFunc("OPTIONS /v1/", s.handleCORS)
 	mux.HandleFunc("OPTIONS /acp/", s.handleCORS)
@@ -120,17 +127,17 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	// Projects & coding-agent project runtimes over /v1 for integrating SaaS
 	// shells (e.g. ShipAny online builder). Scoped per caller/end-user.
 	for pattern, h := range map[string]http.HandlerFunc{
-		"GET /v1/runtime/templates":                               s.HandleListRuntimeTemplates,
-		"GET /v1/agents/{id}/projects":                            s.HandleListProjects,
-		"POST /v1/agents/{id}/projects":                           s.HandleCreateProject,
-		"DELETE /v1/agents/{id}/projects/{pid}":                   s.HandleDeleteProject,
-		"GET /v1/agents/{id}/projects/{pid}/runtime":              s.HandleGetProjectRuntime,
-		"POST /v1/agents/{id}/projects/{pid}/runtime/up":          s.HandleProjectRuntimeUp,
-		"POST /v1/agents/{id}/projects/{pid}/runtime/sleep":       s.HandleProjectRuntimeSleep,
-		"POST /v1/agents/{id}/projects/{pid}/runtime/wake":        s.HandleProjectRuntimeWake,
-		"DELETE /v1/agents/{id}/projects/{pid}/runtime":           s.HandleProjectRuntimeDelete,
-		"GET /v1/agents/{id}/projects/{pid}/preview":              s.HandleProjectPreview,
-		"GET /v1/agents/{id}/projects/{pid}/runtime/logs":         s.HandleProjectRuntimeLogs,
+		"GET /v1/runtime/templates":                         s.HandleListRuntimeTemplates,
+		"GET /v1/agents/{id}/projects":                      s.HandleListProjects,
+		"POST /v1/agents/{id}/projects":                     s.HandleCreateProject,
+		"DELETE /v1/agents/{id}/projects/{pid}":             s.HandleDeleteProject,
+		"GET /v1/agents/{id}/projects/{pid}/runtime":        s.HandleGetProjectRuntime,
+		"POST /v1/agents/{id}/projects/{pid}/runtime/up":    s.HandleProjectRuntimeUp,
+		"POST /v1/agents/{id}/projects/{pid}/runtime/sleep": s.HandleProjectRuntimeSleep,
+		"POST /v1/agents/{id}/projects/{pid}/runtime/wake":  s.HandleProjectRuntimeWake,
+		"DELETE /v1/agents/{id}/projects/{pid}/runtime":     s.HandleProjectRuntimeDelete,
+		"GET /v1/agents/{id}/projects/{pid}/preview":        s.HandleProjectPreview,
+		"GET /v1/agents/{id}/projects/{pid}/runtime/logs":   s.HandleProjectRuntimeLogs,
 	} {
 		mux.HandleFunc(pattern, s.authMiddleware(rateLimitMiddleware(s.limiter, getUserID, h)))
 	}
@@ -178,6 +185,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	// hub the machines dial into. See docs/agl-machines.md.
 	if s.aglHub != nil {
 		for pattern, h := range map[string]http.HandlerFunc{
+			"POST /v1/machines/{id}/link":                 s.handleMachineLink,
 			"POST /v1/machines/pairing":                   s.HandleCreateMachinePairing,
 			"POST /v1/machines/pairing/status":            s.HandleMachinePairingStatus,
 			"GET /v1/machines":                            s.HandleListMachines,

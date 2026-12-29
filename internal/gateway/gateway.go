@@ -241,6 +241,8 @@ func buildToolChainFromResolved(resolved config.ResolvedAgent, category string) 
 // per-UserSpace `SandboxPool` field is just a borrowed reference;
 // shutdown closes this single pool.
 type Gateway struct {
+	turnRedis   *redis.Client
+	turnPrefix  string
 	bus         *bus.MessageBus
 	users       *userSpaceRegistry
 	chanMgr     *channels.Manager
@@ -318,6 +320,9 @@ func (g *Gateway) QuotaStore() usage.QuotaStore { return g.quotaStore }
 
 // Store returns the gateway's storage backend.
 func (g *Gateway) Store() store.Store { return g.store }
+
+// TurnRedis shares the configured Redis connection pool with the turn broker.
+func (g *Gateway) TurnRedis() (*redis.Client, string) { return g.turnRedis, g.turnPrefix }
 
 // SandboxPool returns the gateway's shared system sandbox pool (nil when
 // sandboxing is disabled). The project runtime borrows it so a dev-server
@@ -497,6 +502,7 @@ func New(env *config.EnvConfig) (*Gateway, error) {
 	}
 
 	g := &Gateway{
+		turnRedis: redisClient, turnPrefix: redisPrefix(env.Redis.Prefix),
 		bus:         mb,
 		store:       st,
 		accounts:    accts,

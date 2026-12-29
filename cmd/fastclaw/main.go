@@ -27,6 +27,7 @@ import (
 	"github.com/fastclaw-ai/fastclaw/internal/setup"
 	"github.com/fastclaw-ai/fastclaw/internal/share"
 	"github.com/fastclaw-ai/fastclaw/internal/store"
+	"github.com/fastclaw-ai/fastclaw/internal/turns"
 	"github.com/fastclaw-ai/fastclaw/internal/usermcp"
 )
 
@@ -209,6 +210,8 @@ func runGateway(port int) error {
 	})))
 
 	env := config.LoadEnv()
+	turnApps := os.Getenv("FASTCLAW_TURN_APPS")
+	_ = os.Unsetenv("FASTCLAW_TURN_APPS")
 	if env.Gateway.Port > 0 {
 		port = env.Gateway.Port
 	}
@@ -283,6 +286,15 @@ func runGateway(port int) error {
 	gw.SetChatEvents(webSrv.ChatEventHub())
 
 	apiSrv := api.NewServer(&apiResolver{gw: gw}, authResolver, gwCfg)
+	var turnBroker *turns.Broker
+	if turnApps != "" {
+		db, prefix := gw.TurnRedis()
+		turnBroker, err = turns.New(db, prefix, turnApps)
+		if err != nil {
+			return err
+		}
+		apiSrv.TurnBroker = turnBroker
+	}
 	apiSrv.SetMeter(gw.Usage())
 	apiSrv.SetQuotaStore(gw.QuotaStore())
 	apiSrv.SetStore(gw.Store())
@@ -445,6 +457,9 @@ func runGateway(port int) error {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	if turnBroker != nil {
+		go turnBroker.Run(ctx)
+	}
 	go func() {
 		if err := webSrv.Run(ctx); err != nil {
 			slog.Error("web server error", "error", err)

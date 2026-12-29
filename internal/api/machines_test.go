@@ -371,3 +371,20 @@ func TestMachineAgentSettingsAPI(t *testing.T) {
 		t.Fatalf("update offline: %d", code)
 	}
 }
+
+func TestMachineLinkIsolation(t *testing.T) {
+	h, _ := newMachinesHarness(t)
+	h.addMachine("alice", "mch_test")
+	request := func(user, method string) int {
+		status, _ := h.do("POST", "/v1/machines/mch_test/link", h.keyA, map[string]any{"method": method}, "X-Fastclaw-End-User", user)
+		return status
+	}
+	t.Setenv("FASTCLAW_MACHINE_LINK_ACCOUNTS", "")
+	if request("alice", "session.create") != 403 {
+		t.Fatal("link must be off by default")
+	}
+	t.Setenv("FASTCLAW_MACHINE_LINK_ACCOUNTS", h.appA)
+	if request("bob", "events") != 404 || request("alice", "shell.exec") != 400 || request("alice", "session.get") != 409 {
+		t.Fatal("ownership, method or offline check failed")
+	}
+}
