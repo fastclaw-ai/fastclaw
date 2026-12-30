@@ -87,6 +87,7 @@ export default function ProvidersPage() {
         <div className="grid grid-cols-2 gap-3">
           <select value={draft.apiType} onChange={(e) => setDraft({ ...draft, apiType: e.target.value })} className="rounded border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm">
             <option value="openai-chat">openai-chat</option>
+            <option value="openai-responses">OpenAI Responses</option>
             <option value="anthropic-messages">anthropic-messages</option>
           </select>
           <select value={draft.authType} onChange={(e) => setDraft({ ...draft, authType: e.target.value })} className="rounded border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm">

@@ -79,6 +79,7 @@ const PROVIDER_LABELS: Record<string, string> = {
 
 const API_TYPE_LABELS: Record<string, string> = {
   "openai-chat": "OpenAI Chat Completions",
+  "openai-responses": "OpenAI Responses",
   "anthropic-messages": "Anthropic Messages",
 };
 
@@ -954,7 +955,12 @@ export default function ModelsPage({ scope = "user" }: { scope?: "auto" | "user"
             <div className="grid gap-3 sm:grid-cols-2">
               <div className="space-y-1.5">
                 <Label>{tr("API type", "API 类型")}</Label>
-                <Select value={formApiType} onValueChange={(v: string | null) => v && setFormApi(v)}>
+                <Select disabled={batchTesting} value={formApiType} onValueChange={(v: string | null) => {
+                  if (v && v !== formApiType) {
+                    setFormApi(v);
+                    setModelTests({});
+                  }
+                }}>
                   <SelectTrigger className="w-full">
                     <SelectValue>
                       {(v: unknown) => API_TYPE_LABELS[v as string] ?? (v as string) ?? ""}
@@ -962,9 +968,13 @@ export default function ModelsPage({ scope = "user" }: { scope?: "auto" | "user"
                   </SelectTrigger>
                   <SelectContent>
                     <SelectItem value="openai-chat">OpenAI Chat Completions</SelectItem>
+                    <SelectItem value="openai-responses">OpenAI Responses</SelectItem>
                     <SelectItem value="anthropic-messages">Anthropic Messages</SelectItem>
                   </SelectContent>
                 </Select>
+                {formApiType === "openai-chat" && (
+                  <p className="text-xs text-muted-foreground">{tr("GPT-6 models use Responses automatically.", "GPT-6 系列自动使用 Responses 接口。")}</p>
+                )}
               </div>
               <div className="space-y-1.5">
                 <Label>{tr("Auth type", "认证类型")}</Label>

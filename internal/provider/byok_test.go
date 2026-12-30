@@ -13,7 +13,7 @@ func TestBYOKBlocksPrivateDial(t *testing.T) {
 			t.Fatalf("dial permitted %s", addr)
 		}
 	}
-	for _, kind := range []string{"openai-completions", "anthropic-messages"} {
+	for _, kind := range []string{"openai-completions", "openai-responses", "anthropic-messages"} {
 		p := FromConfig(config.ProviderConfig{APIKey: "test", APIBase: "https://api.example.com", APIType: kind, BYOK: true})
 		switch v := p.(type) {
 		case *OpenAIProvider:

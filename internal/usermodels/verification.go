@@ -26,7 +26,7 @@ func prepareProvider(p *Provider, old Config) error {
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || len(p.APIBase) > 2048 {
 		return errors.New("invalid HTTPS API URL")
 	}
-	if p.APIType != "openai-completions" && p.APIType != "anthropic-messages" {
+	if p.APIType != "openai-completions" && p.APIType != provider.ResponsesAPI && p.APIType != "anthropic-messages" {
 		return errors.New("unsupported API type")
 	}
 	if p.APIKey == "" {
@@ -103,6 +103,12 @@ func testConnection(ctx context.Context, st store.Store, uid string, p Provider,
 	probeCtx, cancel := context.WithTimeout(ctx, 50*time.Second)
 	defer cancel()
 	for _, model := range p.Models {
+		if provider.UsesResponses(p.APIType, model) {
+			if err := provider.ProbeResponses(probeCtx, client, providerKey(p.ID)+"/"+model); err != nil {
+				return model, nil
+			}
+			continue
+		}
 		response, err := client.Chat(probeCtx, []provider.Message{{Role: "user", Content: "Reply OK."}}, nil, providerKey(p.ID)+"/"+model, 64, 1)
 		if err != nil || response == nil || strings.TrimSpace(response.Content+response.Thinking) == "" {
 			return model, nil

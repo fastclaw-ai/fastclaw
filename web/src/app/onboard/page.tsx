@@ -63,6 +63,7 @@ const PROVIDER_LABELS: Record<string, string> = {
 
 const API_TYPE_LABELS: Record<string, string> = {
   "openai-chat": "OpenAI Chat Completions",
+  "openai-responses": "OpenAI Responses",
   "anthropic-messages": "Anthropic Messages",
 };
 
@@ -319,7 +320,7 @@ export default function OnboardPage() {
             apiKey={apiKey}
             setApiKey={setApiKey}
             apiType={apiType}
-            setApiType={setApiType}
+            setApiType={(v) => { setApiType(v); setTestStatus(""); setTestError(""); }}
             authType={authType}
             setAuthType={setAuthType}
             model={model}
@@ -686,7 +687,7 @@ function ProviderStep(props: {
         <div className="grid gap-3 sm:grid-cols-2">
           <div className="space-y-1.5">
             <Label>{tr("API Type", "API 类型")}</Label>
-            <Select value={props.apiType} onValueChange={(v) => v && props.setApiType(v)}>
+            <Select disabled={props.testStatus === "running"} value={props.apiType} onValueChange={(v) => v && props.setApiType(v)}>
               <SelectTrigger className="w-full">
                 <SelectValue>
                   {(v: unknown) => API_TYPE_LABELS[v as string] ?? (v as string) ?? ""}
@@ -694,9 +695,13 @@ function ProviderStep(props: {
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="openai-chat">OpenAI Chat Completions</SelectItem>
+                <SelectItem value="openai-responses">OpenAI Responses</SelectItem>
                 <SelectItem value="anthropic-messages">Anthropic Messages</SelectItem>
               </SelectContent>
             </Select>
+            {props.apiType === "openai-chat" && (
+              <p className="text-xs text-muted-foreground">{tr("GPT-6 models use Responses automatically.", "GPT-6 系列自动使用 Responses 接口。")}</p>
+            )}
           </div>
           <div className="space-y-1.5">
             <Label>{tr("Auth Type", "认证类型")}</Label>

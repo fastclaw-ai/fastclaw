@@ -49,3 +49,39 @@ func TestRunProviderTestRetriesMaxCompletionTokens(t *testing.T) {
 		t.Fatalf("calls = %d, want 2", calls)
 	}
 }
+
+func TestResponsesProviderTestRequiresToolCall(t *testing.T) {
+	for _, tc := range []struct {
+		api, model string
+		tool       bool
+	}{
+		{"openai-chat", "gpt-6.3-astra", true},
+		{"openai-responses", "custom/deployment", true},
+		{"openai-responses", "text-only", false},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+					return
+				}
+				if r.URL.Path != "/v1/responses" || req["model"] != tc.model || req["tools"] == nil || r.Header.Get("api-key") != "test-key" {
+					t.Errorf("bad probe: %s %+v", r.URL, req)
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				item := `{"type":"message","content":[{"type":"output_text","text":"OK"}]}`
+				if tc.tool {
+					item = `{"type":"function_call","call_id":"test","name":"connection_test","arguments":"{}"}`
+				}
+				fmt.Fprintf(w, "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":%s}\n\n", item)
+				fmt.Fprint(w, "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n")
+			}))
+			defer srv.Close()
+			got := runProviderTest(context.Background(), testProviderRequest{APIBase: srv.URL, APIKey: "test-key", Model: tc.model, APIType: tc.api, AuthType: "api-key"})
+			if got["ok"] != tc.tool {
+				t.Fatalf("probe result: %v", got)
+			}
+		})
+	}
+}

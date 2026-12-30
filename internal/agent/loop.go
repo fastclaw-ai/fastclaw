@@ -2213,7 +2213,7 @@ func (a *Agent) contextWindow() int {
 	switch {
 	case strings.Contains(lower, "claude"), strings.Contains(lower, "gemini"):
 		return 200000
-	case strings.Contains(lower, "gpt-5"), strings.Contains(lower, "gpt-4"),
+	case strings.Contains(lower, "gpt-6"), strings.Contains(lower, "gpt-5"), strings.Contains(lower, "gpt-4"),
 		strings.Contains(lower, "o1"), strings.Contains(lower, "o3"),
 		strings.Contains(lower, "o4"), strings.Contains(lower, "deepseek"),
 		strings.Contains(lower, "qwen"), strings.Contains(lower, "minimax"):
@@ -2251,6 +2251,7 @@ func (a *Agent) effectiveMaxTokens() int {
 	highCeiling := strings.Contains(lower, "claude-opus") ||
 		strings.Contains(lower, "claude-sonnet") ||
 		strings.Contains(lower, "claude-haiku-4") ||
+		strings.Contains(lower, "gpt-6") ||
 		strings.Contains(lower, "gpt-5") ||
 		strings.HasPrefix(lower, "o1") ||
 		strings.HasPrefix(lower, "o3") ||

@@ -345,5 +345,7 @@ func NewProvider(apiKey, apiBase, apiType string) Provider {
 	if apiType == "anthropic-messages" {
 		return NewAnthropic(apiKey, apiBase)
 	}
-	return NewOpenAI(apiKey, apiBase)
+	p := NewOpenAI(apiKey, apiBase)
+	p.apiType = apiType
+	return p
 }

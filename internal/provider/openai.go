@@ -16,9 +16,11 @@ import (
 
 // OpenAIProvider implements the Provider interface for OpenAI-compatible APIs.
 type OpenAIProvider struct {
-	apiKey  string
-	apiBase string
-	client  *http.Client
+	apiType      string
+	apiKeyHeader bool
+	apiKey       string
+	apiBase      string
+	client       *http.Client
 	// thinkingModels remembers models whose upstream rejected a request
 	// for lacking reasoning_content (see shouldRetryWithReasoningEcho), so
 	// later calls send it from the start.
@@ -507,6 +509,9 @@ func (p *OpenAIProvider) buildRequest(ctx context.Context, messages []Message, t
 }
 
 func (p *OpenAIProvider) Chat(ctx context.Context, messages []Message, tools []Tool, model string, maxTokens int, temperature float64) (*Response, error) {
+	if UsesResponses(p.apiType, StripProviderPrefix(model)) {
+		return collectResponses(p.responsesStream(ctx, messages, tools, model, maxTokens))
+	}
 	resp, err := p.doChatRequest(ctx, messages, tools, model, maxTokens, temperature, true)
 	if err != nil {
 		return nil, err
@@ -518,6 +523,9 @@ func (p *OpenAIProvider) Chat(ctx context.Context, messages []Message, tools []T
 
 // ChatStream returns a StreamReader that yields chunks as they arrive from the LLM.
 func (p *OpenAIProvider) ChatStream(ctx context.Context, messages []Message, tools []Tool, model string, maxTokens int, temperature float64) (*StreamReader, error) {
+	if UsesResponses(p.apiType, StripProviderPrefix(model)) {
+		return p.responsesStream(ctx, messages, tools, model, maxTokens)
+	}
 	resp, err := p.doChatRequest(ctx, messages, tools, model, maxTokens, temperature, true)
 	if err != nil {
 		return nil, err

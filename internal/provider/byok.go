@@ -11,6 +11,9 @@ import (
 
 func FromConfig(pc config.ProviderConfig) Provider {
 	p := NewProvider(pc.APIKey, pc.APIBase, pc.APIType)
+	if v, ok := p.(*OpenAIProvider); ok {
+		v.apiKeyHeader = pc.AuthType == "api-key"
+	}
 	if !pc.BYOK {
 		return p
 	}

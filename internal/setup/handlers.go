@@ -892,6 +892,18 @@ func (s *Server) handleTestStoredProvider(w http.ResponseWriter, r *http.Request
 // later 404 on. So after the request we also require the response to
 // look like a real Messages / ChatCompletion object.
 func runProviderTest(ctx context.Context, req testProviderRequest) map[string]any {
+	if provider.UsesResponses(req.APIType, req.Model) {
+		if req.Model == "" {
+			req.Model = "gpt-4o-mini"
+		}
+		ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		defer cancel()
+		client := provider.FromConfig(config.ProviderConfig{APIType: provider.ResponsesAPI, APIBase: req.APIBase, APIKey: req.APIKey, AuthType: req.AuthType})
+		if err := provider.ProbeResponses(ctx, client, "probe/"+req.Model); err != nil {
+			return map[string]any{"ok": false, "error": truncate(err.Error(), 240)}
+		}
+		return map[string]any{"ok": true}
+	}
 	base := provider.NormalizeAPIBase(req.APIBase, req.APIType)
 	var testURL string
 	var payload string
