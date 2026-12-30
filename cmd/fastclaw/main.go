@@ -455,6 +455,9 @@ func runGateway(port int) error {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	if broker, ok := apiSrv.TurnBroker.(*turns.Broker); ok {
+		go broker.RunNotifications(ctx)
+	}
 	go func() {
 		if err := webSrv.Run(ctx); err != nil {
 			slog.Error("web server error", "error", err)

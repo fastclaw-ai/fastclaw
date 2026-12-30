@@ -34,7 +34,7 @@ func (b *Broker) complete(p, id, state string) error {
 	ctx, stop := context.WithTimeout(context.Background(), 5*time.Second)
 	defer stop()
 	k := p + id
-	pair, err := b.db.HMGet(ctx, k, "user", "session").Result()
+	pair, err := b.db.HMGet(ctx, k, "user", "session", "notify_state").Result()
 	if err != nil {
 		return err
 	}
@@ -42,7 +42,18 @@ func (b *Broker) complete(p, id, state string) error {
 		return redis.Nil
 	}
 	user, session := pair[0].(string), pair[1].(string)
-	return finish.Run(ctx, b.db, []string{p + "active:" + digest(user, session), p + "user:" + digest(user), p + "due", k, k + ":input"}, id, state).Err()
+	keys := []string{p + "active:" + digest(user, session), p + "user:" + digest(user), p + "due", k, k + ":input"}
+	if pair[2] == "pending" {
+		keys = append(keys, b.notifyQueue())
+	}
+	err = finish.Run(ctx, b.db, keys, id, state).Err()
+	if err == nil && pair[2] == "pending" {
+		select {
+		case b.wake <- struct{}{}:
+		default:
+		}
+	}
+	return err
 }
 
 // No token, browser cookie, original request context or caller-selected URL

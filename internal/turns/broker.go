@@ -1,6 +1,7 @@
 // Package turns runs native completions independently of their HTTP readers.
 // A separate turn-run holds the product's orchestration, UI replay and
-// settlement state. Both APIs are pull-only and scoped to a User key ID.
+// settlement state. Both APIs scope results to a User key ID.
+// Native completions may also signal a caller-supplied HTTPS endpoint.
 package turns
 
 import (
@@ -23,9 +24,11 @@ import (
 )
 
 type Broker struct {
-	db      *redis.Client
-	execute http.HandlerFunc
-	prefix  string
+	db           *redis.Client
+	execute      http.HandlerFunc
+	prefix       string
+	notifyClient *http.Client
+	wake         chan struct{}
 }
 
 var name = regexp.MustCompile("^[a-zA-Z0-9_-]{1,64}$")
@@ -38,13 +41,14 @@ func New(db *redis.Client, prefix string, execute http.HandlerFunc) (*Broker, er
 	if db == nil || execute == nil {
 		return nil, errors.New("turns require Redis and a completion handler")
 	}
-	return &Broker{db: db, prefix: prefix + ":turns:", execute: execute}, nil
+	return &Broker{db: db, prefix: prefix + ":turns:", execute: execute, notifyClient: newNotifyClient(), wake: make(chan struct{}, 1)}, nil
 }
 
 type job struct {
 	User, Session, Kind, Nonce         string
 	Payload                            json.RawMessage
 	Parent, Agent, SessionKey, Channel string
+	NotifyURL                          string `json:"notify_url"`
 }
 
 func digest(parts ...string) string {
@@ -76,6 +80,13 @@ if ARGV[10]=='queued' then
 end
 redis.call('ZADD',KEYS[6],ARGV[9],ARGV[1])
 redis.call('EXPIRE',KEYS[6],ARGV[5])
+if KEYS[7] then
+ redis.call('HSET',KEYS[4],'notify_state','pending')
+ redis.call('HSET',KEYS[8],'url',ARGV[11],'secret',ARGV[12])
+ redis.call('EXPIRE',KEYS[8],ARGV[4])
+ redis.call('ZADD',KEYS[7],ARGV[9],KEYS[4])
+ redis.call('EXPIRE',KEYS[7],ARGV[4])
+end
 return ARGV[1]`)
 var claim = redis.NewScript(`
 if redis.call('HGET',KEYS[2],'cancel') then return nil end
@@ -102,6 +113,9 @@ redis.call('ZREM',KEYS[2],ARGV[1])
 redis.call('ZREM',KEYS[3],ARGV[1])
 redis.call('HSET',KEYS[4],'state',ARGV[2])
 redis.call('DEL',KEYS[5])
+if KEYS[6] and redis.call('ZSCORE',KEYS[6],KEYS[4])==redis.call('HGET',KEYS[4],'deadline') then
+ redis.call('ZADD',KEYS[6],0,KEYS[4])
+end
 return 1`)
 
 func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -192,9 +206,20 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			p + "active:" + digest(j.User, j.Session),
 			k + ":input", k, p + "due", p + "user:" + digest(j.User),
 		}
-		result, err := submit.Run(c, b.db, keys, id, raw, now.Add(10*time.Second).Unix(),
-			int(retention.Seconds()), int(lifetime.Seconds())+60,
-			j.Kind, j.User, j.Session, now.Add(lifetime).Unix(), state).Text()
+		args := []any{id, raw, now.Add(10 * time.Second).Unix(),
+			int(retention.Seconds()), int(lifetime.Seconds()) + 60,
+			j.Kind, j.User, j.Session, now.Add(lifetime).Unix(), state}
+		if j.NotifyURL != "" {
+			token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+			if product || !ok || token == "" || !validNotifyURL(c, j.NotifyURL) {
+				http.Error(w, "invalid notify_url", 400)
+				return
+			}
+			keys = append(keys, b.notifyQueue(), k+":notify")
+			args = append(args, j.NotifyURL, notifySecret(token, id))
+			j.NotifyURL = "" // only the outbox needs the destination
+		}
+		result, err := submit.Run(c, b.db, keys, args...).Text()
 		if err != nil {
 			unavailable(w)
 			return

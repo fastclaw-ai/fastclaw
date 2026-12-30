@@ -223,17 +223,27 @@ func checkScheme(raw string) error {
 // to public unless EnvAllowPrivate. The address is checked again at dial
 // time, so a later DNS change can't point the hook inside.
 func ValidateHookURL(ctx context.Context, raw string) error {
+	return validateHookURL(ctx, raw, allowPrivate())
+}
+
+// ValidatePublicHookURL always enforces public HTTPS, even when a local
+// development exception is enabled for the account's billing hook.
+func ValidatePublicHookURL(ctx context.Context, raw string) error {
+	return validateHookURL(ctx, raw, false)
+}
+
+func validateHookURL(ctx context.Context, raw string, privateOK bool) error {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Host == "" || u.Hostname() == "" {
 		return errors.New("url must be an absolute https URL")
 	}
-	if err := checkScheme(u.String()); err != nil {
+	if u.Scheme != "https" && !(privateOK && u.Scheme == "http") {
 		return errors.New("url must use https")
 	}
 	if u.User != nil {
 		return errors.New("url must not contain credentials")
 	}
-	if allowPrivate() {
+	if privateOK {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, HookTimeout)
@@ -264,6 +274,15 @@ func CheckScheme(raw string) error { return checkScheme(raw) }
 // EnvAllowPrivate) and dials the address it checked, so DNS can't swap in
 // another between check and connect.
 func guardedDial(ctx context.Context, network, addr string) (net.Conn, error) {
+	return dialHook(ctx, network, addr, allowPrivate())
+}
+
+// PublicHookDial resolves and pins a public address on every new connection.
+func PublicHookDial(ctx context.Context, network, addr string) (net.Conn, error) {
+	return dialHook(ctx, network, addr, false)
+}
+
+func dialHook(ctx context.Context, network, addr string, privateOK bool) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
@@ -275,7 +294,7 @@ func guardedDial(ctx context.Context, network, addr string) (net.Conn, error) {
 	if len(ips) == 0 {
 		return nil, fmt.Errorf("no addresses for %s", host)
 	}
-	if !allowPrivate() {
+	if !privateOK {
 		for _, ip := range ips {
 			if isBlockedAddr(ip.IP) {
 				return nil, fmt.Errorf("billing hook: blocked address %s for host %s", ip.IP, host)

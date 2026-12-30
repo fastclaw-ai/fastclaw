@@ -1,7 +1,8 @@
-# Pull-based FastClaw turns
+# FastClaw asynchronous turns
 
 The FastClaw gateway runs chat and AGC completions independently of HTTP
-readers. It never calls a site to execute or settle a turn. The site pulls
+readers. A native turn may notify an HTTPS endpoint when its result is
+ready. Only the task ID travels in this notification. The site pulls
 the native stream, interprets its tools, saves the answer, sends any IM
 messages and applies its own billing policy. Existing billing authorization
 hooks, Trig and IM webhooks have separate purposes and remain unchanged.
@@ -19,7 +20,7 @@ hooks, Trig and IM webhooks have separate purposes and remain unchanged.
    access, replacing the key with a new ID does not. Use separate accounts
    for independent agents, billing and machine ownership. Keep staging and
    production keys separate. Restrict keys to trusted servers.
-3. Deploy each product's Worker together with the `TURN_RUNNER` Workflow
+3. For products using `/v1/turn-runs`, deploy the Worker with the `TURN_RUNNER` Workflow
    binding and minute Cron Trigger in its Wrangler template. Pick a unique
    workflow name for each deployment. Retain other triggers, Hyperdrive
    and existing secrets. The site checks its queued envelopes locally
@@ -65,6 +66,84 @@ without a separate end-user header. Send the end user in the job.
 The same user, session and nonce return the original ID. Another live nonce
 on that session returns 409. A transport success can still include an agent
 error event. Interpret the same protocol as the synchronous endpoint.
+
+## Optional completion notifications
+
+Upgrade all gateway replicas before enabling notifications. Older servers
+ignore unknown fields. Only `POST /v1/turns` accepts a top-level
+`notify_url`. Omit it to keep stream or polling behavior unchanged.
+The product chooses the endpoint from its own trusted configuration for
+each task. No registration or new secret is required.
+
+```json
+{
+  "kind": "chat",
+  "user": "user-123",
+  "session": "conversation-123",
+  "nonce": "imc-message-id",
+  "notify_url": "https://app.example.com/api/fastclaw/notify",
+  "payload": {
+    "agent_id": "agent-123",
+    "stream": true,
+    "messages": [{"role": "user", "content": "Hello"}]
+  }
+}
+```
+
+The same field works with `kind: "group"`. FastClaw accepts public HTTPS
+URLs on port 443 up to 2048 bytes, without credentials or a fragment.
+Keep tokens and personal data out of the URL. The gateway checks DNS on
+submission and again when dialing. Redirects are never followed. The
+first accepted nonce fixes the destination, even if the caller resubmits
+with another URL.
+
+When the state becomes `completed`, `failed` or `cancelled`, FastClaw
+POSTs JSON such as `{"task_id":"EXAMPLE123"}`. The ID equals the submission
+response's `id`. The response content, usage, session and API key stay
+out of the notification. The callback may arrive before the submitter
+has saved the ID. Return a retryable error until that mapping is ready.
+
+### Receiving a notification
+
+Use the server-only helpers in [turn-notify.ts](../sdk/turn-notify.ts).
+
+1. Submit with `submitNotifiedTurn(credentials, job)`. Keep the original nonce
+   for retries. Store the task ID with the business record, user and session.
+2. Limit the POST body to 512 bytes. Pass its exact text, the
+   `X-Fastclaw-Signature` header and the submitting API key to
+   `verifyTurnNotification`. Reject a null result. Accept only known IDs.
+3. Call `readNotifiedTurn(credentials, id)` against the configured FastClaw
+   origin. Compare the user and session to the stored record. A completed
+   turn returns the original HTTP response including SSE if requested.
+   Parse usage and tool errors according to the original protocol.
+   Never send partial output from cancelled or failed turns as a success.
+4. Deduplicate by task ID in durable storage. Commit any charge and the
+   pending IM delivery together, then dispatch through the site's own IMC
+   client. Return 2xx once the work is durably accepted. Duplicate deliveries
+   should also return 2xx. Keep exactly one owner for settlement. Do not
+   charge again from an existing Workflow or usage synchronizer.
+
+The header uses `t=<unix seconds>,v1=<lowercase hex>`. Derive the binary
+per-task secret with HMAC-SHA256 keyed by the submitting API key over UTF-8
+`fastclaw.turn.notify.v1`, a single zero byte and the task ID. Sign the
+timestamp, a literal dot and the original body with that secret using
+HMAC-SHA256. Verify in constant time within five minutes. Redis stores
+only the scoped signing secret for delivery. Drain outstanding tasks
+before rotating credentials.
+
+### Delivery and recovery
+
+The Redis queue survives gateway restarts. An expired lease can result in
+duplicate delivery. Each attempt has a ten-second timeout. Non-2xx or
+transport failures retry after 5 seconds, 30 seconds, 2 minutes, 5 minutes
+and 10 minutes. Retries send only the notification. If the executing
+process disappears, the deadline triggers a failure notification.
+
+`GET /v1/turns/{id}` includes `notify_state` for opted-in tasks. Its values
+are `pending`, `delivered` and `failed`. Reconcile undelivered results before
+the one-hour retention window ends. Delivery failure leaves the turn result
+intact. A notification covers one native completion. Product jobs with
+several native turns still need their own orchestration.
 
 ## Site orchestration
 
