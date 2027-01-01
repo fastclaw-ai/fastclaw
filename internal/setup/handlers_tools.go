@@ -65,7 +65,7 @@ var builtinCatalog = []categoryCatalog{
 		Label: "Image Generation",
 		Providers: []providerCatalog{
 			{Name: "grouter", Label: "gRouter", NeedsKey: true, NeedsURL: true, DefaultEndpoint: "https://api.grouter.ai/v1", Models: []string{"nano-banana-2", "nano-banana-pro", "gpt-image-2"}},
-			{Name: "openai", Label: "OpenAI", NeedsKey: true, Models: []string{"gpt-image-1", "dall-e-3"}},
+			{Name: "openai", Label: "OpenAI", NeedsKey: true, Models: []string{"gpt-image-2.6-flare", "gpt-image-2.6-sunburst"}},
 			{Name: "replicate", Label: "Replicate", NeedsKey: true, Models: []string{"flux-schnell", "flux-dev", "flux-pro", "sdxl", "ideogram"}},
 			// fal takes any model path too (fal-ai/…); option edit_model
 			// names the image-to-image model used with reference images.
